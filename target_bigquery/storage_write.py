@@ -25,7 +25,6 @@ from typing import (
     cast,
 )
 
-import orjson
 from google.cloud.bigquery import SchemaField
 from google.cloud.bigquery_storage_v1 import BigQueryWriteClient, exceptions, types, writer
 from google.protobuf import json_format, message
@@ -39,6 +38,7 @@ from target_bigquery.core import (
     storage_client_factory,
 )
 from target_bigquery.proto_gen import proto_schema_factory_v2
+from target_bigquery.serialize import dumps
 
 logger = logging.getLogger(__name__)
 
@@ -178,10 +178,10 @@ def serialize_json_fields(record: dict[str, Any], schema: Iterable[SchemaField])
         if field.field_type.upper() == "JSON":
             if field.mode.upper() == "REPEATED":
                 record[field.name] = [
-                    orjson.dumps(_normalize_json_value(item)).decode("utf-8") for item in value
+                    dumps(_normalize_json_value(item)).decode("utf-8") for item in value
                 ]
             else:
-                record[field.name] = orjson.dumps(_normalize_json_value(value)).decode("utf-8")
+                record[field.name] = dumps(_normalize_json_value(value)).decode("utf-8")
         elif field.field_type.upper() == "RECORD":
             if field.mode.upper() == "REPEATED":
                 record[field.name] = [
@@ -490,7 +490,7 @@ class BigQueryStorageWriteSink(BaseBigQuerySink):
 
     def preprocess_record(self, record: dict, context: dict) -> dict:
         record = super().preprocess_record(record, context)
-        record["data"] = orjson.dumps(make_json_compatible(record["data"])).decode("utf-8")
+        record["data"] = dumps(make_json_compatible(record["data"])).decode("utf-8")
         return record
 
     def process_record(self, record: dict[str, Any], context: dict[str, Any]) -> None:

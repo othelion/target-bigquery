@@ -20,9 +20,8 @@ from queue import Empty
 from time import sleep
 from typing import Any, cast
 
-import orjson
 from google.api_core.exceptions import NotFound
-from google.cloud import _http, bigquery
+from google.cloud import bigquery
 
 from target_bigquery.core import (
     BaseBigQuerySink,
@@ -31,6 +30,7 @@ from target_bigquery.core import (
     bigquery_client_factory,
     make_json_compatible,
 )
+from target_bigquery.serialize import dumps
 
 
 class Job:
@@ -62,8 +62,6 @@ class StreamingInsertWorker(BaseWorker):
 
     def run(self) -> None:
         """Run the worker."""
-        # A monkey patch since we can't override the default json encoder...
-        cast(Any, _http).json = orjson
         client: bigquery.Client = bigquery_client_factory(self.credentials)
         while True:
             try:
@@ -136,7 +134,7 @@ class BigQueryStreamingInsertSink(BaseBigQuerySink):
 
     def preprocess_record(self, record: dict, context: dict) -> dict:
         record = super().preprocess_record(record, context)
-        record["data"] = orjson.dumps(make_json_compatible(record["data"])).decode("utf-8")
+        record["data"] = dumps(make_json_compatible(record["data"])).decode("utf-8")
         return record
 
     @property

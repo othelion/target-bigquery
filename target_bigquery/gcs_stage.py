@@ -24,7 +24,6 @@ from queue import Empty
 from typing import Any, cast
 
 import google.cloud.storage as storage
-import orjson
 from google.api_core.exceptions import NotFound
 from google.cloud import bigquery
 from google.cloud.storage.blob import BlobWriter
@@ -41,6 +40,7 @@ from target_bigquery.core import (
     gcs_client_factory,
     make_json_compatible,
 )
+from target_bigquery.serialize import dumps
 
 
 class Job:
@@ -174,7 +174,7 @@ class BigQueryGcsStagingSink(BaseBigQuerySink):
 
     def process_record(self, record: dict[str, Any], context: dict[str, Any]) -> None:
         self.buffer.write(
-            orjson.dumps(make_json_compatible(record), option=orjson.OPT_APPEND_NEWLINE)
+            dumps(make_json_compatible(record), newline=True)
         )
 
     def process_batch(self, context: dict[str, Any]) -> None:

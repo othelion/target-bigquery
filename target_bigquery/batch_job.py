@@ -21,7 +21,6 @@ from multiprocessing.dummy import Process as _Thread
 from queue import Empty
 from typing import Any, cast
 
-import orjson
 from google.api_core.exceptions import Conflict
 from google.cloud import bigquery
 
@@ -34,6 +33,7 @@ from target_bigquery.core import (
     bigquery_client_factory,
     make_json_compatible,
 )
+from target_bigquery.serialize import dumps
 
 
 class Job:
@@ -151,7 +151,7 @@ class BigQueryBatchJobSink(BaseBigQuerySink):
 
     def process_record(self, record: dict[str, Any], context: dict[str, Any]) -> None:
         self.buffer.write(
-            orjson.dumps(make_json_compatible(record), option=orjson.OPT_APPEND_NEWLINE)
+            dumps(make_json_compatible(record), newline=True)
         )
 
     def process_batch(self, context: dict[str, Any]) -> None:
