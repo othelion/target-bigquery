@@ -33,7 +33,6 @@ from typing import (
     cast,
 )
 
-import orjson
 from google.cloud.bigquery_storage_v1 import BigQueryWriteClient, types, writer
 from google.protobuf import json_format
 from proto import Message
@@ -46,6 +45,7 @@ import logging
 
 from target_bigquery.core import BaseBigQuerySink, BaseWorker, Denormalized, storage_client_factory
 from target_bigquery.proto_gen import proto_schema_factory_v2
+from target_bigquery.serialize import dumps
 
 logger = logging.getLogger(__name__)
 
@@ -349,7 +349,7 @@ class BigQueryStorageWriteSink(BaseBigQuerySink):
 
     def preprocess_record(self, record: dict, context: dict) -> dict:
         record = super().preprocess_record(record, context)
-        record["data"] = orjson.dumps(record["data"]).decode("utf-8")
+        record["data"] = dumps(record["data"]).decode("utf-8")
         return record
 
     def process_record(self, record: Dict[str, Any], context: Dict[str, Any]) -> None:
