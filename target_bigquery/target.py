@@ -9,19 +9,48 @@
 # The above copyright notice and this permission notice shall be included in all copies or
 # substantial portions of the Software.
 """BigQuery target class."""
+
+from __future__ import annotations
+
 import copy
+import multiprocessing as mp
+import multiprocessing.dummy as mp_dummy
 import os
 import time
 import uuid
-from typing import TYPE_CHECKING, Callable, Dict, List, Optional, Tuple, Type, Union
+from collections import deque
+from collections.abc import Callable, Sequence
+from importlib import metadata
+from queue import Full
+from types import FrameType
+from typing import (
+    Any,
+    cast,
+)
 
 from singer_sdk import Sink
 from singer_sdk import typing as th
+from singer_sdk.helpers._classproperty import classproperty
 from singer_sdk.target_base import Target
 
-from target_bigquery.batch_job import BigQueryBatchJobDenormalizedSink, BigQueryBatchJobSink
-from target_bigquery.core import BaseBigQuerySink, BaseWorker, BigQueryCredentials, ParType
-from target_bigquery.gcs_stage import BigQueryGcsStagingDenormalizedSink, BigQueryGcsStagingSink
+from target_bigquery.batch_job import (
+    BigQueryBatchJobDenormalizedSink,
+    BigQueryBatchJobSink,
+)
+from target_bigquery.core import (
+    FALSE_STRINGS,
+    TRUE_STRINGS,
+    BaseBigQuerySink,
+    BaseWorker,
+    BigQueryCredentials,
+    ParType,
+)
+from target_bigquery.gcs_stage import (
+    BigQueryGcsStagingDenormalizedSink,
+    BigQueryGcsStagingSink,
+)
+from target_bigquery.process_errors import ErrorReceiver
+from target_bigquery.process_queue import ProcessJobQueue
 from target_bigquery.storage_write import (
     BigQueryStorageWriteDenormalizedSink,
     BigQueryStorageWriteSink,
@@ -30,10 +59,6 @@ from target_bigquery.streaming_insert import (
     BigQueryStreamingInsertDenormalizedSink,
     BigQueryStreamingInsertSink,
 )
-
-if TYPE_CHECKING:
-    from multiprocessing import Process, Queue
-    from multiprocessing.connection import Connection
 
 # Defaults for target worker pool parameters
 MAX_WORKERS = 15
@@ -52,6 +77,7 @@ class TargetBigQuery(Target):
     _MAX_RECORD_AGE_IN_MINUTES = 5.0
 
     name = "target-bigquery"
+    package_name = "z3-target-bigquery"
     config_jsonschema = th.PropertiesList(
         th.Property(
             "credentials_path",
@@ -96,12 +122,12 @@ class TargetBigQuery(Target):
         th.Property(
             "timeout",
             th.IntegerType,
-            description="Default timeout for batch_job and gcs_stage derived LoadJobs.",
+            description="Timeout in seconds for batch_job/gcs_stage LoadJobs, streaming_insert requests, query submission/result waits (views, MERGE, overwrite), and each Storage Write stream creation/append completion/finalize/commit wait. Query timeouts must be positive integers. Storage Write creation/finalize/commit SDK retries are disabled; creation retains three target setup attempts; other SDK retries can exceed this value. It does not cancel remote operations or impose a whole-process deadline.",
             default=600,
         ),
         th.Property(
             "denormalized",
-            th.StringType,
+            th.BooleanType,
             description=(
                 "Determines whether to denormalize the data before writing to BigQuery. A false"
                 " value will write data using a fixed JSON column based schema, while a true value"
@@ -137,6 +163,14 @@ class TargetBigQuery(Target):
             default=False,
         ),
         th.Property(
+            "timestamp_format",
+            th.StringType,
+            description=(
+                "Optional BigQuery PARSE_TIMESTAMP format string used for generated timestamp"
+                " view columns when generate_view=true."
+            ),
+        ),
+        th.Property(
             "bucket",
             th.StringType,
             description="The GCS bucket to use for staging data. Only used if method is gcs_stage.",
@@ -147,6 +181,7 @@ class TargetBigQuery(Target):
                 {
                     "type": "string",
                     "enum": [
+                        "none",
                         "year",
                         "month",
                         "day",
@@ -158,12 +193,63 @@ class TargetBigQuery(Target):
             description="The granularity of the partitioning strategy. Defaults to month.",
         ),
         th.Property(
+            "partition_granularity_by_stream",
+            th.CustomType(
+                {
+                    "type": "object",
+                    "additionalProperties": {
+                        "type": "string",
+                        "enum": ["none", "hour", "day", "month", "year"],
+                    },
+                }
+            ),
+            required=False,
+            description=(
+                "Optional stream-name pattern overrides for partition_granularity. "
+                "Patterns use fnmatch and the last matching entry wins."
+            ),
+        ),
+        th.Property(
+            "partition_expiration_days",
+            th.IntegerType,
+            required=False,
+            description="If set for date- or timestamp-type partitions, the partition will expire that many days after the date it represents.",
+        ),
+        th.Property(
             "cluster_on_key_properties",
             th.BooleanType,
             default=False,
             description=(
                 "Determines whether to cluster on the key properties from the tap. Defaults to"
                 " false. When false, clustering will be based on _sdc_batched_at instead."
+            ),
+        ),
+        th.Property(
+            "clustering_fields",
+            th.ArrayType(th.StringType),
+            required=False,
+            description=(
+                "Optional explicit BigQuery clustering fields. When set, this takes precedence"
+                " over cluster_on_key_properties. An empty list disables clustering entirely,"
+                " mirroring partition_granularity=none."
+            ),
+        ),
+        th.Property(
+            "clustering_fields_by_stream",
+            th.CustomType(
+                {
+                    "type": "object",
+                    "additionalProperties": {
+                        "type": "array",
+                        "items": {"type": "string"},
+                    },
+                }
+            ),
+            required=False,
+            description=(
+                "Optional stream-name pattern overrides for clustering fields. Patterns use"
+                " fnmatch and the last matching entry wins. An empty array disables clustering"
+                " for matching streams."
             ),
         ),
         th.Property(
@@ -192,6 +278,12 @@ class TargetBigQuery(Target):
                     th.BooleanType,
                     default=False,
                     description="Convert columns to snake case",
+                ),
+                th.Property(
+                    "replace_period_with_underscore",
+                    th.BooleanType,
+                    default=False,
+                    description="Convert periods to underscores",
                 ),
             ),
             description=(
@@ -248,6 +340,7 @@ class TargetBigQuery(Target):
                 {
                     "anyOf": [
                         {"type": "boolean"},
+                        {"type": "string"},
                         {"type": "array", "items": {"type": "string"}},
                     ]
                 }
@@ -257,9 +350,10 @@ class TargetBigQuery(Target):
                 "Determines if we should upsert. Defaults to false. A value of true will write to a"
                 " temporary table and then merge into the target table (upsert). This requires the"
                 " target table to be unique on the key properties. A value of false will write to"
-                " the target table directly (append). A value of an array of strings will evaluate"
-                " the strings in order using fnmatch. At the end of the array, the value of the"
-                " last match will be used. If not matched, the default value is false (append)."
+                " the target table directly (append). String booleans are accepted for env-based"
+                " configuration. A string or array of strings will evaluate the strings in order"
+                " using fnmatch. At the end of the array, the value of the last match will be used."
+                " If not matched, the default value is false (append)."
             ),
         ),
         th.Property(
@@ -268,6 +362,7 @@ class TargetBigQuery(Target):
                 {
                     "anyOf": [
                         {"type": "boolean"},
+                        {"type": "string"},
                         {"type": "array", "items": {"type": "string"}},
                     ]
                 }
@@ -276,11 +371,12 @@ class TargetBigQuery(Target):
             description=(
                 "Determines if the target table should be overwritten on load. Defaults to false. A"
                 " value of true will write to a temporary table and then overwrite the target table"
-                " inside a transaction (so it is safe). A value of false will write to the target"
-                " table directly (append). A value of an array of strings will evaluate the strings"
-                " in order using fnmatch. At the end of the array, the value of the last match will"
-                " be used. If not matched, the default value is false. This is mutually exclusive"
-                " with the `upsert` option. If both are set, `upsert` will take precedence."
+                " atomically with CREATE OR REPLACE TABLE. A value of false will write to the"
+                " target table directly (append). String booleans are accepted for env-based"
+                " configuration. A string or array of strings will evaluate the strings in order"
+                " using fnmatch. At the end of the array, the value of the last match will be used."
+                " If not matched, the default value is false. This is mutually exclusive with the"
+                " `upsert` option. If both are set, `upsert` will take precedence."
             ),
         ),
         th.Property(
@@ -289,6 +385,7 @@ class TargetBigQuery(Target):
                 {
                     "anyOf": [
                         {"type": "boolean"},
+                        {"type": "string"},
                         {"type": "array", "items": {"type": "string"}},
                     ]
                 }
@@ -303,6 +400,26 @@ class TargetBigQuery(Target):
                 " unique in the source system. Data lake ingestion is often a good example of this"
                 " where the same unique record may exist in the lake at different points in time"
                 " from different extracts."
+                " String booleans and pattern strings are accepted for env-based configuration."
+            ),
+        ),
+        th.Property(
+            "temporary_table_expiration_hours",
+            th.IntegerType,
+            default=168,
+            description=(
+                "Number of hours before upsert and overwrite temporary tables expire. Defaults"
+                " to 168 hours so long-running syncs do not lose staged data after one day."
+            ),
+        ),
+        th.Property(
+            "temporary_table_name_template",
+            th.StringType,
+            default="{table_name}__{timestamp}__{uuid}",
+            description=(
+                "Template for upsert and overwrite temporary table names. Supports {table_name},"
+                " {timestamp}, and {uuid}; characters outside letters, digits, and underscores are"
+                " normalized to underscores."
             ),
         ),
         th.Property(
@@ -319,6 +436,7 @@ class TargetBigQuery(Target):
 
     def __init__(self, *args, **kwargs) -> None:
         super().__init__(*args, **kwargs)
+        self._destination_owners: dict[tuple[str, str, str], tuple[str, str]] = {}
         self.max_parallelism = 1
         (
             self.proc_cls,
@@ -326,10 +444,18 @@ class TargetBigQuery(Target):
             self.queue_cls,
             self.par_typ,
         ) = self.get_parallelization_components()
-        self.queue = self.queue_cls()
+        sink_class = self.get_sink_class()
+        self._storage_queue_bounded = issubclass(sink_class, BigQueryStorageWriteSink)
+        self.queue = (
+            self.queue_cls(maxsize=cast(type[BigQueryStorageWriteSink], sink_class).MAX_JOBS_QUEUED)
+            if self._storage_queue_bounded
+            else self.queue_cls()
+        )
         self.job_notification, self.job_notifier = self.pipe_cls(False)
         self.log_notification, self.log_notifier = self.pipe_cls(False)
         self.error_notification, self.error_notifier = self.pipe_cls(False)
+        self._pending_worker_errors: deque[tuple[Exception, str]] = deque()
+        self._process_error_channels: dict[str, ErrorReceiver] = {}
         self._credentials = BigQueryCredentials(
             self.config.get("credentials_path"),
             self.config.get("credentials_json"),
@@ -337,23 +463,59 @@ class TargetBigQuery(Target):
         )
 
         def worker_factory():
-            return self.get_sink_class().worker_cls_factory(
-                self.proc_cls,
-                self.config,
-            )(
-                ext_id=uuid.uuid4().hex,
-                queue=self.queue,
-                credentials=self._credentials,
-                job_notifier=self.job_notifier,
-                log_notifier=self.log_notifier,
-                error_notifier=self.error_notifier,
-            )
+            ext_id = uuid.uuid4().hex
+            notifier = self.error_notifier
+            if self.par_typ is ParType.PROCESS:
+                receiver, notifier = ErrorReceiver.create()
+                self._process_error_channels[ext_id] = receiver
+            try:
+                return cast(
+                    type[BaseWorker],
+                    self.get_sink_class().worker_cls_factory(
+                        self.proc_cls,
+                        dict(self.config),
+                    ),
+                )(
+                    ext_id=ext_id,
+                    queue=self.queue,
+                    credentials=self._credentials,
+                    job_notifier=self.job_notifier,
+                    log_notifier=self.log_notifier,
+                    error_notifier=notifier,
+                )
+            except BaseException:
+                if self.par_typ is ParType.PROCESS:
+                    self._process_error_channels.pop(ext_id).close()
+                    notifier.close()
+                raise
 
         self.worker_factory = worker_factory
-        self.workers: List[Union[BaseWorker, "Process"]] = []
-        self.worker_pings: Dict[str, float] = {}
+        self.workers: list[BaseWorker | Any] = []
+        self.worker_pings: dict[str, float] = {}
         self._jobs_enqueued = 0
         self._last_worker_creation = 0.0
+
+    @classproperty
+    def _env_var_config(cls) -> dict[str, Any]:  # noqa: N805
+        config = super()._env_var_config
+        # The SDK casts these boolean/string/array unions to bool, losing patterns.
+        # Keep their text for the existing stream-selection parser instead.
+        for setting in ("upsert", "overwrite", "dedupe_before_upsert"):
+            name = f"{cls._env_var_prefix}{setting.upper()}"
+            if name in os.environ:
+                raw = os.environ[name]
+                # Preserve the SDK's existing boolean decisions, including aliases.
+                if raw.strip().lower() not in TRUE_STRINGS | FALSE_STRINGS:
+                    config[setting] = raw
+        return config
+
+    @classproperty
+    def plugin_version(self) -> str:
+        """Get the installed package version."""
+        try:
+            return metadata.version(self.package_name)
+        except metadata.PackageNotFoundError:
+            return "[could not be detected]"
 
     def increment_jobs_enqueued(self) -> None:
         """Increment the number of jobs enqueued."""
@@ -365,28 +527,24 @@ class TargetBigQuery(Target):
 
     def get_parallelization_components(
         self, default=ParType.THREAD
-    ) -> Tuple[
-        Type["Process"],
-        Callable[[bool], Tuple["Connection", "Connection"]],
-        Callable[[], "Queue"],
+    ) -> tuple[
+        type[Any],
+        Callable[[bool], tuple[Any, Any]],
+        Callable[..., Any],
         ParType,
     ]:
         """Get the appropriate Process, Pipe, and Queue classes and the assoc ParTyp enum."""
-        use_procs: Optional[bool] = self.config.get("options", {}).get("process_pool")
+        use_procs: bool | None = self.config.get("options", {}).get("process_pool")
 
         if use_procs is None:
             use_procs = default == ParType.PROCESS
 
         if not use_procs:
-            from multiprocessing.dummy import Pipe, Process, Queue
-
             self.logger.info("Using thread-based parallelism")
-            return Process, Pipe, Queue, ParType.THREAD
+            return mp_dummy.Process, mp_dummy.Pipe, mp_dummy.Queue, ParType.THREAD
         else:
-            from multiprocessing import Pipe, Process, Queue
-
             self.logger.info("Using process-based parallelism")
-            return Process, Pipe, Queue, ParType.PROCESS
+            return mp.Process, mp.Pipe, ProcessJobQueue, ParType.PROCESS
 
     # Worker management methods, which are used to manage the number of
     # workers in the pool. The ensure_workers method should be called
@@ -421,33 +579,40 @@ class TargetBigQuery(Target):
         if the add_worker_predicate evaluates to True. It will always
         ensure that there is at least one worker in the pool."""
         workers_to_cull = []
-        worker_spawned = False
         for i, worker in enumerate(self.workers):
-            if not worker.is_alive():
+            if not cast(Any, worker).is_alive():
                 workers_to_cull.append(i)
         for i in reversed(workers_to_cull):
             worker = self.workers.pop(i)
-            worker.join()  # Wait for the worker to terminate. This should be a no-op.
+            self._join_worker(worker)
+            self._check_worker_exit(worker)
             self.logger.info("Culling terminated worker %s", worker.ext_id)
         while self.add_worker_predicate or not self.workers:
             worker = self.worker_factory()
-            worker.start()
+            try:
+                cast(Any, worker).start()
+            except BaseException:
+                receiver = self._process_error_channels.pop(worker.ext_id, None)
+                if receiver is not None:
+                    receiver.close()
+                    worker.error_notifier.close()
+                raise
+            finally:
+                if worker.ext_id in self._process_error_channels:
+                    worker.error_notifier.close()
             self.workers.append(worker)
-            worker_spawned = True
             self.logger.info("Adding worker %s", worker.ext_id)
             self._last_worker_creation = time.time()
-        if worker_spawned:
-            ...
 
     # SDK overrides to inject our worker management logic and sink selection.
 
-    def get_sink_class(self, stream_name: Optional[str] = None) -> Type[BaseBigQuerySink]:
+    def get_sink_class(self, stream_name: str | None = None) -> type[BaseBigQuerySink]:
         """Returns the sink class to use for a given stream based on user config."""
         _ = stream_name
-        method, denormalized = self.config.get("method", "storage_write_api"), self.config.get(
-            "denormalized", False
+        method, denormalized = (
+            self.config.get("method", "storage_write_api"),
+            self.config.get("denormalized", False),
         )
-        denormalized = denormalized.lower() == "true"
         if method == "batch_job":
             if denormalized:
                 return BigQueryBatchJobDenormalizedSink
@@ -466,13 +631,27 @@ class TargetBigQuery(Target):
             return BigQueryStorageWriteSink
         raise ValueError(f"Unknown method: {method}")
 
+    def claim_destination(
+        self, stream_name: str, project: str, dataset: str, table: str, *, kind: str = "table"
+    ) -> None:
+        """Reserve a table or generated view in the shared per-run namespace."""
+        destination = (project, dataset, table)
+        owner = self._destination_owners.get(destination)
+        if owner is not None and owner != (stream_name, kind):
+            raise ValueError(
+                f"Streams {owner[0]!r} ({owner[1]}) and {stream_name!r} ({kind}) resolve to the same BigQuery "
+                f"destination {project}.{dataset}.{table}. Use distinct destination names. "
+                "Earlier writes or checkpoints are not rolled back."
+            )
+        self._destination_owners[destination] = (stream_name, kind)
+
     def get_sink(
         self,
         stream_name: str,
         *,
-        record: Optional[dict] = None,
-        schema: Optional[dict] = None,
-        key_properties: Optional[List[str]] = None,
+        record: dict | None = None,
+        schema: dict | None = None,
+        key_properties: Sequence[str] | None = None,
     ) -> Sink:
         """Get a sink for a stream. If the sink does not exist, create it. This override skips sink recreation
         on schema change. Meaningful mid stream schema changes are not supported and extremely rare to begin
@@ -492,52 +671,198 @@ class TargetBigQuery(Target):
         """Drain a sink. Includes a hook to manage the worker pool and notifications."""
         # self.logger.info(f"Jobs queued : {self.queue.qsize()} | Max nb jobs queued : {os.cpu_count() * 4} | Nb workers : {len(self.workers)} | Max nb workers : {os.cpu_count() * 2}")
         self.resize_worker_pool()
+        self._drain_worker_notifications()
+        self._handle_worker_error()
+        super().drain_one(sink)
+
+    def _drain_worker_notifications(self) -> None:
+        if self.par_typ is ParType.PROCESS:
+            for receiver in getattr(self, "_process_error_channels", {}).values():
+                self._pending_worker_errors.extend(receiver.drain())
+            while self.error_notification.poll():
+                self._pending_worker_errors.append(self.error_notification.recv())
+            for sink in self._sinks_active.values():
+                if isinstance(sink, BigQueryGcsStagingSink):
+                    sink._collect_uploaded_uris()
+        self._drain_job_notifications()
+        while self.log_notification.poll():
+            self.logger.info(self.log_notification.recv())
+
+    def _drain_job_notifications(self) -> None:
         while self.job_notification.poll():
             ext_id = self.job_notification.recv()
             self.worker_pings[ext_id] = time.time()
             self._jobs_enqueued -= 1
-        while self.log_notification.poll():
-            msg = self.log_notification.recv()
-            self.logger.info(msg)
-        if self.error_notification.poll():
-            e, msg = self.error_notification.recv()
+
+    def _check_process_job_completion(self) -> None:
+        if self.par_typ is not ParType.PROCESS:
+            return
+        self._drain_job_notifications()
+        if self._jobs_enqueued != 0:
+            msg = f"Process job completion mismatch: {self._jobs_enqueued} outstanding jobs."
+            if self.config.get("fail_fast", True):
+                raise RuntimeError(msg)
+            self.logger.warning(msg)
+
+    def _handle_worker_error(self, *, shutdown_workers: bool = True) -> None:
+        """Raise or log a worker error notification according to fail-fast config."""
+        feeder_error = getattr(getattr(self, "queue", None), "feeder_error", None)
+        if feeder_error is not None:
+            msg = f"Process queue feeder failed; queued data may be incomplete: {feeder_error}"
+            if self.config.get("fail_fast", True):
+                if shutdown_workers:
+                    self._shutdown_workers()
+                raise RuntimeError(msg) from feeder_error
+            self.logger.warning(msg)
+        if self._pending_worker_errors or self.error_notification.poll():
+            e, msg = (
+                self._pending_worker_errors.popleft()
+                if self._pending_worker_errors
+                else self.error_notification.recv()
+            )
             if self.config.get("fail_fast", True):
                 self.logger.error(msg)
-                try:
-                    # Try to drain if we can. This is a best effort.
-                    # TODO: we should consider if draining here is the right thing
-                    # to do. It's _possible_ we increment the state message when
-                    # data is not actually written. Its _unlikely_ so the upside is
-                    # greater than the downside for now but will revisit this.
-                    self.logger.error("Draining all sinks and terminating.")
-                    self.drain_all(is_endofpipe=True)
-                except Exception:
-                    self.logger.error("Drain failed.")
+                self.logger.error("Terminating workers without writing state.")
+                if shutdown_workers:
+                    try:
+                        self._shutdown_workers()
+                    except RuntimeError:
+                        self.logger.exception("Worker shutdown also failed.")
                 raise RuntimeError(msg) from e
             else:
                 self.logger.warning(msg)
-        super().drain_one(sink)
 
     def drain_all(self, is_endofpipe: bool = False) -> None:  # type: ignore
         """Drain all sinks and write state message. If is_endofpipe, execute clean_up() on all sinks.
         Includes an additional hook to allow sinks to do any pre-state message processing."""
         state = copy.deepcopy(self._latest_state)
-        sink: BaseBigQuerySink
         self._drain_all(list(self._sinks_active.values()), self.max_parallelism)
         if is_endofpipe:
-            for worker in self.workers:
-                if worker.is_alive():
-                    self.queue.put(None)
-            while len(self.workers):
-                worker.join()
-                worker = self.workers.pop()
-            for sink in self._sinks_active.values():
-                sink.clean_up()
+            self._shutdown_workers()
+            self._handle_worker_error(shutdown_workers=False)
+            self._check_process_job_completion()
+            self._clean_up_sinks()
         else:
-            for worker in self.workers:
-                worker.join()
-            for sink in self._sinks_active.values():
-                sink.pre_state_hook()
-        if state:
+            self._join_workers()
+            self._handle_worker_error()
+            self._check_process_job_completion()
+            self._run_pre_state_hooks()
+        # Overwrite staging is published only at EOF. Singer state is global, so
+        # defer it while any sink still has an unpublished replacement.
+        if state and not self._has_pending_overwrite():
             self._write_state_message(state)
         self._reset_max_record_age()
+
+    def _has_pending_overwrite(self) -> bool:
+        return any(
+            getattr(sink, "overwrite_target", None) is not None
+            for sink in self._sinks_active.values()
+        )
+
+    def _handle_termination(self, signum: int, frame: FrameType | None) -> None:
+        if self._has_pending_overwrite():
+            self.logger.warning(
+                "Interrupted overwrite: leaving staging unpublished and withholding state."
+            )
+            try:
+                self._shutdown_workers()
+            finally:
+                raise SystemExit(128 + signum)
+        super()._handle_termination(signum, frame)
+
+    def enqueue_storage_job(self, job: Any) -> None:
+        """Admit a Storage Write job while servicing worker progress."""
+        self._put_storage_queue(job)
+        self.increment_jobs_enqueued()
+
+    def _put_storage_queue(self, job: Any, *, shutdown: bool = False) -> bool:
+        while True:
+            try:
+                self.queue.put(job, block=False)
+                return True
+            except Full:
+                self._drain_worker_notifications()
+                if shutdown:
+                    # No replacement workers or recursive shutdown here. A dead
+                    # pool cannot consume more sentinels; exit checks follow.
+                    if not any(cast(Any, worker).is_alive() for worker in self.workers):
+                        return False
+                else:
+                    self._handle_worker_error()
+                    self.resize_worker_pool()
+                    self._handle_worker_error()
+                time.sleep(0.1)
+
+    def _shutdown_workers(self) -> None:
+        """Send poison pills to live workers, then join and clear the pool."""
+        for worker in self.workers:
+            if cast(Any, worker).is_alive():
+                if getattr(self, "_storage_queue_bounded", False):
+                    if not self._put_storage_queue(None, shutdown=True):
+                        break
+                else:
+                    self.queue.put(None)
+        stopped = []
+        while self.workers:
+            worker = self.workers.pop()
+            self._join_worker(worker)
+            stopped.append(worker)
+        for worker in stopped:
+            self._check_worker_exit(worker, shutdown_workers=False)
+
+    def _join_workers(self) -> None:
+        """Join workers without clearing the pool."""
+        for worker in self.workers:
+            self._join_worker(worker)
+
+        for worker in self.workers:
+            self._check_worker_exit(worker, shutdown_workers=False)
+
+    def _join_worker(self, worker: Any) -> None:
+        if self.par_typ is ParType.PROCESS:
+            while worker.is_alive():
+                self._drain_worker_notifications()
+                worker.join(timeout=0.1)
+            self._drain_worker_notifications()
+            receiver = getattr(self, "_process_error_channels", {}).pop(worker.ext_id, None)
+            if receiver is not None:
+                self._pending_worker_errors.extend(receiver.drain(finished=True))
+        worker.join()
+
+    def _check_worker_exit(self, worker: Any, *, shutdown_workers: bool = True) -> None:
+        """Detect process failures that could not send an error notification."""
+        exitcode = getattr(worker, "exitcode", None)
+        completion = getattr(worker, "normal_completion", None)
+        if exitcode is not None and exitcode != 0:
+            reason = f"exited with status {exitcode}"
+        elif completion is not None and not completion.is_set():
+            reason = "exited without normal completion"
+        else:
+            return
+        msg = f"Worker {worker.ext_id} {reason}; queued data may be incomplete."
+        if self.config.get("fail_fast", True):
+            self.logger.error(msg)
+            if shutdown_workers:
+                self._shutdown_workers()
+            self._handle_worker_error(shutdown_workers=False)
+            raise RuntimeError(msg)
+        self.logger.warning(msg)
+
+    def _clean_up_sinks(self) -> None:
+        """Run end-of-pipe cleanup hooks for all active sinks."""
+        for sink in self._sinks_active.values():
+            cast(BaseBigQuerySink, sink).clean_up()
+
+    def _run_pre_state_hooks(self) -> None:
+        """Run pre-state hooks for all active sinks."""
+        for sink in self._sinks_active.values():
+            cast(BaseBigQuerySink, sink).pre_state_hook()
+
+    def _validate_config(self, *, raise_errors: bool = True) -> list[str]:
+        """Don't throw on config validation since our JSON schema doesn't seem to play well with meltano for whatever reason"""
+        del raise_errors
+        return super()._validate_config(raise_errors=False)
+
+
+if __name__ == "__main__":
+    TargetBigQuery.cli()

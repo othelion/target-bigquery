@@ -19,37 +19,43 @@ import time
 import traceback
 import uuid
 from abc import ABC, abstractmethod
+from decimal import Decimal
 
 try:
     from functools import cache
 except ImportError:
     from functools import lru_cache as cache
 
-from contextlib import contextmanager
+from collections.abc import Iterable, Sequence
+from contextlib import contextmanager, suppress
 from copy import copy
 from dataclasses import dataclass, field
 from enum import Enum
 from fnmatch import fnmatch
 from io import BytesIO
-from multiprocessing import Process, Queue
+from multiprocessing import Event, Process, Queue
 from multiprocessing.connection import Connection
 from pathlib import Path
+from string import Formatter
 from subprocess import PIPE, Popen
 from tempfile import TemporaryFile
 from textwrap import dedent, indent
-from typing import IO, TYPE_CHECKING, Any, Dict, Iterable, List, Optional, Tuple, Type, Union
+from typing import (
+    IO,
+    Any,
+    cast,
+)
 
-from google.api_core.exceptions import Conflict
-from google.cloud import bigquery, bigquery_storage_v1, storage
+import google.cloud.storage as storage
+from google.api_core.exceptions import NotFound
+from google.cloud import bigquery, bigquery_storage_v1
 from google.cloud.bigquery import SchemaField
 from google.cloud.bigquery.table import TimePartitioning, TimePartitioningType
+from singer_sdk.exceptions import MissingKeyPropertiesError
 from singer_sdk.sinks import BatchSink
 from tenacity import retry, retry_if_exception_type, stop_after_attempt, wait_fixed
 
-from target_bigquery.constants import DEFAULT_SCHEMA
-
-if TYPE_CHECKING:
-    from target_bigquery.target import TargetBigQuery
+from target_bigquery.constants import DEFAULT_SCHEMA, SDC_FIELDS
 
 
 class IngestionStrategy(Enum):
@@ -69,6 +75,11 @@ PARTITION_STRATEGY = {
     "HOUR": TimePartitioningType.HOUR,
 }
 
+PARTITION_GRANULARITIES = frozenset({"none", *map(str.lower, PARTITION_STRATEGY)})
+
+TRUE_STRINGS = {"1", "true", "t", "yes", "y", "on"}
+FALSE_STRINGS = {"", "0", "false", "f", "no", "n", "off", "none", "null"}
+
 
 class SchemaResolverVersion(Enum):
     """The schema resolver version to use."""
@@ -80,6 +91,136 @@ class SchemaResolverVersion(Enum):
         return str(self.value)
 
 
+@dataclass(frozen=True)
+class TableLayout:
+    """The physical BigQuery layout requested for a stream."""
+
+    partition_granularity: str
+    partition_expiration_days: int | None
+    clustering_fields: tuple[str, ...]
+
+    @property
+    def is_partitioned(self) -> bool:
+        return self.partition_granularity != "none"
+
+    def table_options(self) -> dict[str, Any]:
+        """Return the BigQuery client options used when initially creating a table."""
+        options: dict[str, Any] = {}
+        if self.clustering_fields:
+            options["clustering_fields"] = self.clustering_fields
+        if self.is_partitioned:
+            expiration_ms = (
+                self.partition_expiration_days * 24 * 60 * 60 * 1000
+                if self.partition_expiration_days is not None
+                else None
+            )
+            options["time_partitioning"] = TimePartitioning(
+                type_=PARTITION_STRATEGY[self.partition_granularity.upper()],
+                field="_sdc_batched_at",
+                expiration_ms=expiration_ms,
+            )
+        return options
+
+    def overwrite_ddl(self, target: "BigQueryTable", source: "BigQueryTable") -> str:
+        """Build a layout-preserving CTAS statement for an overwrite."""
+        clauses = [f"CREATE OR REPLACE TABLE {target.get_escaped_name()}"]
+        if self.is_partitioned:
+            clauses.append(
+                "PARTITION BY TIMESTAMP_TRUNC(`_sdc_batched_at`, "
+                f"{self.partition_granularity.upper()})"
+            )
+        if self.clustering_fields:
+            clauses.append(
+                "CLUSTER BY " + ", ".join(f"`{field}`" for field in self.clustering_fields)
+            )
+        if self.is_partitioned and self.partition_expiration_days is not None:
+            clauses.append(f"OPTIONS(partition_expiration_days={self.partition_expiration_days})")
+        clauses.append(f"AS SELECT * FROM {source.get_escaped_name()}")
+        return "\n".join(clauses)
+
+    def matches_table(self, table: bigquery.Table) -> bool:
+        """Return whether an existing table has this exact physical layout."""
+        if table.range_partitioning is not None:
+            return False
+        partitioning = table.time_partitioning
+        if self.is_partitioned != (partitioning is not None):
+            return False
+        if partitioning is not None:
+            partition_type = partitioning.type_
+            partition_type = getattr(partition_type, "name", partition_type)
+            if str(partition_type).upper() != self.partition_granularity.upper():
+                return False
+            if partitioning.field != "_sdc_batched_at":
+                return False
+            expected_expiration_ms = (
+                self.partition_expiration_days * 24 * 60 * 60 * 1000
+                if self.partition_expiration_days is not None
+                else None
+            )
+            if partitioning.expiration_ms != expected_expiration_ms:
+                return False
+        return tuple(table.clustering_fields or ()) == self.clustering_fields
+
+
+def _normalize_string_selection(selection: str) -> bool | list[Any]:
+    normalized = selection.strip()
+    lowered = normalized.lower()
+    if lowered in TRUE_STRINGS:
+        return True
+    if lowered in FALSE_STRINGS:
+        return False
+    if normalized.startswith("["):
+        with suppress(json.JSONDecodeError):
+            parsed = json.loads(normalized)
+            return parsed if isinstance(parsed, list) else bool(parsed)
+    return [part.strip() for part in normalized.split(",") if part.strip()]
+
+
+def _pattern_selection_result(pattern: str, stream_name: str) -> bool | None:
+    inverted = pattern.startswith("!")
+    pattern = pattern[1:] if inverted else pattern
+    if not fnmatch(stream_name, pattern):
+        return None
+    return not inverted
+
+
+def _list_selection_matches(selection: list[Any], stream_name: str) -> bool:
+    selected = False
+    for pattern in selection:
+        if not isinstance(pattern, str):
+            selected = bool(pattern)
+            continue
+        pattern_result = _pattern_selection_result(pattern, stream_name)
+        selected = selected if pattern_result is None else pattern_result
+    return selected
+
+
+def selection_matches(selection: Any, stream_name: str) -> bool:
+    """Return whether a boolean, string, or pattern list selects a stream."""
+    if isinstance(selection, bool):
+        return selection
+    if isinstance(selection, str):
+        selection = _normalize_string_selection(selection)
+    if isinstance(selection, list):
+        return _list_selection_matches(selection, stream_name)
+    return bool(selection)
+
+
+def make_json_compatible(value: Any) -> Any:
+    """Return a value compatible with BigQuery JSON upload and load paths."""
+    if isinstance(value, Decimal):
+        if value.is_finite() and value == value.to_integral_value():
+            return int(value)
+        if value.is_finite():
+            return float(value)
+        return str(value)
+    if isinstance(value, dict):
+        return {key: make_json_compatible(item) for key, item in value.items()}
+    if isinstance(value, list):
+        return [make_json_compatible(item) for item in value]
+    return value
+
+
 @dataclass
 class BigQueryTable:
     name: str
@@ -88,13 +229,14 @@ class BigQueryTable:
     """The dataset that this table belongs to."""
     project: str
     """The project that this table belongs to."""
-    jsonschema: Dict[str, Any]
+    jsonschema: dict[str, Any]
     """The jsonschema for this table."""
     ingestion_strategy: IngestionStrategy
     """The ingestion strategy for this table."""
-    transforms: Dict[str, bool] = field(default_factory=dict)
+    transforms: dict[str, bool] = field(default_factory=dict)
     """A dict of transformation rules to apply to the table schema."""
     schema_resolver_version: SchemaResolverVersion = SchemaResolverVersion.V1
+    timestamp_format: str | None = None
 
     @property
     def schema_translator(self) -> "SchemaTranslator":
@@ -104,10 +246,11 @@ class BigQueryTable:
                 schema=self.jsonschema,
                 transforms=self.transforms,
                 resolver_version=self.schema_resolver_version,
+                timestamp_format=self.timestamp_format,
             )
         return self._schema_translator
 
-    def get_schema(self, apply_transforms: bool = False) -> List[bigquery.SchemaField]:
+    def get_schema(self, apply_transforms: bool = False) -> list[bigquery.SchemaField]:
         """Returns the jsonschema to bigquery schema translation for this table."""
         if apply_transforms:
             return self.schema_translator.translated_schema_transformed
@@ -117,12 +260,14 @@ class BigQueryTable:
         """Returns the table name as as escaped SQL string."""
         return f"`{self.project}`.`{self.dataset}`.`{self.name}{suffix}`"
 
-    def get_resolved_schema(self, apply_transforms: bool = False) -> List[bigquery.SchemaField]:
+    def get_resolved_schema(self, apply_transforms: bool = False) -> list[bigquery.SchemaField]:
         """Returns the schema for this table after factoring in the ingestion strategy."""
         if self.ingestion_strategy is IngestionStrategy.FIXED:
             return DEFAULT_SCHEMA
         elif self.ingestion_strategy is IngestionStrategy.DENORMALIZED:
             return self.get_schema(apply_transforms)
+        else:
+            raise ValueError(f"Invalid ingestion strategy: {self.ingestion_strategy}")
 
     def __str__(self) -> str:
         return f"{self.project}.{self.dataset}.{self.name}"
@@ -135,9 +280,11 @@ class BigQueryTable:
         """Returns a DatasetReference for this table."""
         return bigquery.DatasetReference(self.project, self.dataset)
 
-    @cache
     def as_table(self, apply_transforms: bool = False, **kwargs) -> bigquery.Table:
         """Returns a Table instance for this table."""
+        if hasattr(self, "_table"):
+            return self._table
+
         table = bigquery.Table(
             self.as_ref(),
             schema=self.get_resolved_schema(apply_transforms),
@@ -160,7 +307,7 @@ class BigQueryTable:
         client: bigquery.Client,
         apply_transforms: bool = False,
         **kwargs,
-    ) -> Tuple[bigquery.Dataset, bigquery.Table]:
+    ) -> bool:
         """Creates a dataset and table for this table.
 
         This is a convenience method that wraps the creation of a dataset and
@@ -168,38 +315,36 @@ class BigQueryTable:
         a new table if one already exists."""
         if not hasattr(self, "_dataset"):
             try:
-                self._dataset = client.create_dataset(
-                    self.as_dataset(**kwargs["dataset"]), exists_ok=False
-                )
-            except Conflict:
-                dataset = client.get_dataset(self.as_dataset(**kwargs["dataset"]))
-                if dataset.location != kwargs["dataset"]["location"]:
-                    raise Exception(
-                        f"Location of existing dataset {dataset.dataset_id} ({dataset.location}) "
-                        f"does not match specified location: {kwargs['dataset']['location']}"
-                    )
-                else:
-                    self._dataset = dataset
+                self._dataset = client.get_dataset(self.as_dataset_ref())
+            except NotFound:
+                self._dataset = client.create_dataset(self.as_dataset(**kwargs["dataset"]))
         if not hasattr(self, "_table"):
             try:
+                self._table = client.get_table(self.as_ref())
+            except NotFound:
                 self._table = client.create_table(
                     self.as_table(
                         apply_transforms and self.ingestion_strategy != IngestionStrategy.FIXED,
                         **kwargs["table"],
                     )
                 )
-            except Conflict:
-                self._table = client.get_table(self.as_ref())
-            else:
-                # Wait for eventual consistency
+                # Wait for eventual consistency (for the sake of GRPC's default stream)
                 time.sleep(5)
-        return self._dataset, self._table
 
-    def default_table_options(self) -> Dict[str, Any]:
-        """Returns the default table options for this table."""
-        schema_dump = json.dumps(self.jsonschema)
+                # the table was created
+                return True
+
+        # the table already exists
+        return False
+
+    def default_table_options(self) -> dict[str, Any]:
+        """Return non-layout table options for this table.
+
+        Layout is resolved per stream by ``BaseBigQuerySink`` so a default monthly
+        partition never leaks into streams configured as unpartitioned.
+        """
+        schema_dump = json.dumps(make_json_compatible(self.jsonschema))
         return {
-            "clustering_fields": ["_sdc_batched_at"],
             "description": (
                 "Generated by target-bigquery.\nStream Schema\n{schema}\nBigQuery Ingestion"
                 " Strategy: {strategy}".format(
@@ -209,30 +354,55 @@ class BigQueryTable:
                     strategy=self.ingestion_strategy,
                 )
             ),
-            "time_partitioning": TimePartitioning(
-                type_=TimePartitioningType.MONTH, field="_sdc_batched_at"
-            ),
         }
 
     @staticmethod
-    def default_dataset_options() -> Dict[str, Any]:
+    def default_dataset_options() -> dict[str, Any]:
         """Returns the default dataset options for this dataset."""
         return {"location": "US"}
 
     def __hash__(self) -> int:
-        return hash((self.name, self.dataset, self.project, json.dumps(self.jsonschema)))
+        return hash((self.name, self.dataset, self.project, json.dumps(make_json_compatible(self.jsonschema))))
+
+    def __eq__(self, other: object) -> bool:
+        if not isinstance(other, BigQueryTable):
+            return NotImplemented
+        return (
+            self.name,
+            self.dataset,
+            self.project,
+            self.jsonschema,
+            self.ingestion_strategy,
+            self.transforms,
+            self.schema_resolver_version,
+            self.timestamp_format,
+        ) == (
+            other.name,
+            other.dataset,
+            other.project,
+            other.jsonschema,
+            other.ingestion_strategy,
+            other.transforms,
+            other.schema_resolver_version,
+            other.timestamp_format,
+        )
 
 
 @dataclass
 class BigQueryCredentials:
     """BigQuery credentials."""
 
-    path: Optional[Union[str, Path]] = None
-    json: Optional[str] = None
-    project: Optional[str] = None
+    path: str | Path | None = None
+    json: str | None = None
+    project: str | None = None
 
     def __hash__(self) -> int:
         return hash((self.path, self.json, self.project))
+
+    def __eq__(self, other: object) -> bool:
+        if not isinstance(other, BigQueryCredentials):
+            return NotImplemented
+        return (self.path, self.json, self.project) == (other.path, other.json, other.project)
 
 
 class BaseWorker(ABC):
@@ -248,19 +418,25 @@ class BaseWorker(ABC):
         error_notifier: "Connection",
         log_notifier: "Connection",
     ):
-        """Initialize a worker."""
         super().__init__()
         self.ext_id: str = ext_id
-        self.queue: "Queue" = queue
+        self.queue: Queue = queue
         self.credentials: BigQueryCredentials = credentials
-        self.job_notifier: "Connection" = job_notifier
-        self.error_notifier: "Connection" = error_notifier
-        self.log_notifier: "Connection" = log_notifier
+        self.job_notifier: Connection = job_notifier
+        self.error_notifier: Connection = error_notifier
+        self.log_notifier: Connection = log_notifier
+        self.normal_completion = Event()
 
     @abstractmethod
     def run(self) -> None:
         """Run the worker."""
         raise NotImplementedError
+
+    def mark_job_done(self) -> None:
+        """Account for a data job when the queue supports task tracking."""
+        task_done = getattr(self.queue, "task_done", None)
+        if task_done is not None:
+            task_done()
 
     def serialize_exception(self, exc: Exception) -> str:
         """Serialize an exception to a string."""
@@ -279,20 +455,18 @@ class BaseBigQuerySink(BatchSink):
 
     def __init__(
         self,
-        target: "TargetBigQuery",
+        target: Any,
         stream_name: str,
-        schema: Dict[str, Any],
-        key_properties: Optional[List[str]],
+        schema: dict[str, Any],
+        key_properties: Sequence[str] | None,
     ) -> None:
-        """Initialize the sink."""
         super().__init__(target, stream_name, schema, key_properties)
         self._credentials = BigQueryCredentials(
             self.config.get("credentials_path"),
             self.config.get("credentials_json"),
             self.config["project"],
         )
-        self.client = bigquery_client_factory(self._credentials)
-        opts = {
+        self.table_opts: dict[str, Any] = {
             "project": self.config["project"],
             "dataset": self.config["dataset"],
             "jsonschema": self.schema,
@@ -301,114 +475,256 @@ class BaseBigQuerySink(BatchSink):
             "schema_resolver_version": SchemaResolverVersion(
                 self.config.get("schema_resolver_version", 1)
             ),
+            "timestamp_format": self.config.get("timestamp_format"),
         }
-        self.table = BigQueryTable(name=self.table_name, **opts)
-        self.create_target(key_properties=key_properties)
-        self.update_schema()
-        self.merge_target: Optional[BigQueryTable] = None
-        self.overwrite_target: Optional[BigQueryTable] = None
-        # In absence of dedupe or overwrite candidacy, we append to the target table directly
-        # If the stream is marked for one of these strategies, we create a temporary table instead
-        # and merge or overwrite the target table with the temporary table after the ingest.
+        self.table = BigQueryTable(name=self.table_name, **self.table_opts)
+        target.claim_destination(stream_name, self.table.project, self.table.dataset, self.table.name)
+        if self.generate_view:
+            target.claim_destination(
+                stream_name,
+                self.table.project,
+                self.table.dataset,
+                f"{self.table.name}_view",
+                kind="view",
+            )
+        self.client = bigquery_client_factory(self._credentials)
+        if self.ingestion_strategy is IngestionStrategy.DENORMALIZED:
+            try:
+                self.table.schema_translator.validate_transform_collisions()
+                self._validate_existing_nested_schema()
+            except ValueError as exc:
+                raise ValueError(f"Stream {stream_name!r}: {exc}") from exc
+        self._input_key_properties = list(key_properties or [])
+        self._key_properties = self._target_key_properties(key_properties)
+
+        self.merge_target: BigQueryTable | None = None
+        self.overwrite_target: BigQueryTable | None = None
+        # Upsert takes precedence over overwrite. Validate an existing overwrite
+        # destination before create_target can refresh a view or update its schema.
         if (
-            key_properties
+            self.key_properties
             and self.ingestion_strategy is IngestionStrategy.DENORMALIZED
             and self._is_upsert_candidate()
         ):
             self.merge_target = copy(self.table)
-            self.table = BigQueryTable(name=f"{self.table_name}__{uuid.uuid4()}", **opts)
-            self.table.create_table(
-                self.client,
-                self.apply_transforms,
-                **{
-                    "table": {
-                        "expires": datetime.datetime.now() + datetime.timedelta(days=1),
-                    },
-                    "dataset": {
-                        "location": self.config.get(
-                            "location", BigQueryTable.default_dataset_options()["location"]
-                        )
-                    },
-                },
-            )
-            time.sleep(2.5)  # Wait for eventual consistency
         elif self._is_overwrite_candidate():
             self.overwrite_target = copy(self.table)
-            self.table = BigQueryTable(name=f"{self.table_name}__{uuid.uuid4()}", **opts)
-            self.table.create_table(
-                self.client,
-                self.apply_transforms,
-                **{
-                    "table": {
-                        "expires": datetime.datetime.now() + datetime.timedelta(days=1),
-                    },
-                    "dataset": {
-                        "location": self.config.get(
-                            "location", BigQueryTable.default_dataset_options()["location"]
-                        )
-                    },
-                },
-            )
-            time.sleep(2.5)  # Wait for eventual consistency
+            with suppress(NotFound):
+                self._assert_overwrite_layout_compatible()
+
+        if self.merge_target is not None or self.overwrite_target is not None:
+            self._validate_staging_template()
+
+        created = self.create_target(key_properties=self.key_properties)
+        if not created:
+            if self.overwrite_target is not None:
+                self._assert_overwrite_layout_compatible()
+            self.update_schema()
+        if self.merge_target is not None or self.overwrite_target is not None:
+            self._create_overwrite_table()
 
         self.global_par_typ = target.par_typ
         self.global_queue = target.queue
         self.increment_jobs_enqueued = target.increment_jobs_enqueued
 
+    def _validate_existing_nested_schema(self) -> None:
+        """Check existing nested fields before destination or staging mutations."""
+        self.table.get_resolved_schema(self.apply_transforms)
+        try:
+            existing = self._get_bigquery_client().get_table(self.table.as_ref())
+        except NotFound:
+            return
+        self._validate_nested_schema(existing.schema)
+
+    def _validate_nested_schema(self, existing: Sequence[SchemaField]) -> None:
+        expected = self.table.get_resolved_schema(self.apply_transforms)
+        aliases = {"STRUCT": "RECORD", "INT64": "INTEGER", "FLOAT64": "FLOAT", "BOOL": "BOOLEAN"}
+
+        def field_type(field: SchemaField) -> str:
+            return aliases.get(field.field_type.upper(), field.field_type.upper())
+
+        def mismatch(path: str, detail: str) -> None:
+            raise ValueError(
+                f"Destination {self.table}: incompatible nested schema at {path}: {detail}. "
+                "No automatic nested rename or backfill is performed. Migrate to a compatible "
+                "table or reload into a new destination; see README 'Nested schema migration'."
+            )
+
+        def compare(wanted: SchemaField, actual: SchemaField, path: str) -> None:
+            if (field_type(wanted), wanted.mode) != (field_type(actual), actual.mode):
+                mismatch(
+                    path,
+                    f"expected {wanted.field_type}/{wanted.mode}, "
+                    f"found {actual.field_type}/{actual.mode}",
+                )
+            wanted_names = [child.name for child in wanted.fields]
+            actual_names = [child.name for child in actual.fields]
+            if wanted_names != actual_names:
+                mismatch(
+                    path, f"expected ordered children {wanted_names!r}, found {actual_names!r}"
+                )
+            for child, current in zip(wanted.fields, actual.fields, strict=True):
+                compare(child, current, f"{path}[{child.name!r}]")
+
+        current_fields = {field.name: field for field in existing}
+        for wanted in expected:
+            actual = current_fields.get(wanted.name)
+            if actual is not None and "RECORD" in (field_type(wanted), field_type(actual)):
+                compare(wanted, actual, f"$[{wanted.name!r}]")
+
+    def _create_overwrite_table(self) -> None:
+        expiration_hours = self.config.get("temporary_table_expiration_hours", 7 * 24)
+        self.table = BigQueryTable(
+            name=self._temporary_table_name(),
+            **self.table_opts,
+        )
+        self.table.create_table(
+            self._get_bigquery_client(),
+            self.apply_transforms,
+            **{
+                "table": {
+                    "expires": datetime.datetime.now(datetime.timezone.utc)
+                    + datetime.timedelta(hours=expiration_hours),
+                },
+                "dataset": {
+                    "location": self.config.get(
+                        "location",
+                        BigQueryTable.default_dataset_options()["location"],
+                    )
+                },
+            },
+        )
+        time.sleep(2.5)  # Wait for eventual consistency
+
+    def resolved_layout(self, key_properties: Sequence[str] | None = None) -> TableLayout:
+        """Resolve partitioning, expiration, and clustering for this stream.
+
+        Overrides use fnmatch and retain mapping insertion order, so the last
+        matching pattern wins just like the target's other stream selectors.
+        """
+        granularity = str(self.config.get("partition_granularity", "month")).lower()
+        overrides = self.config.get("partition_granularity_by_stream", {}) or {}
+        if not isinstance(overrides, dict):
+            raise ValueError(
+                "partition_granularity_by_stream must be a mapping of patterns to values"
+            )
+        for pattern, candidate in overrides.items():
+            if not isinstance(pattern, str):
+                raise ValueError("partition_granularity_by_stream patterns must be strings")
+            if fnmatch(self.stream_name, pattern):
+                granularity = str(candidate).lower()
+        if granularity not in PARTITION_GRANULARITIES:
+            valid = ", ".join(sorted(PARTITION_GRANULARITIES))
+            raise ValueError(
+                f"Invalid partition granularity {granularity!r} for stream {self.stream_name!r}. "
+                f"Expected one of: {valid}."
+            )
+
+        clustering_fields = self.config.get("clustering_fields")
+        if clustering_fields is not None:
+            clustering = tuple(clustering_fields[:4])
+        elif key_properties and self.config.get("cluster_on_key_properties", False):
+            clustering = tuple(key_properties[:4])
+        else:
+            clustering = ("_sdc_batched_at",)
+        clustering_overrides = self.config.get("clustering_fields_by_stream", {}) or {}
+        if not isinstance(clustering_overrides, dict):
+            raise ValueError(
+                "clustering_fields_by_stream must be a mapping of patterns to field lists"
+            )
+        for pattern, candidate in clustering_overrides.items():
+            if not isinstance(pattern, str):
+                raise ValueError("clustering_fields_by_stream patterns must be strings")
+            if fnmatch(self.stream_name, pattern):
+                clustering = tuple(candidate[:4])
+        return TableLayout(
+            partition_granularity=granularity,
+            partition_expiration_days=self.config.get("partition_expiration_days"),
+            clustering_fields=clustering,
+        )
+
+    def _assert_overwrite_layout_compatible(self) -> None:
+        """Fail before staging data when an overwrite would change table layout."""
+        target = self.overwrite_target
+        if target is None:
+            raise RuntimeError("overwrite layout check called without an overwrite target")
+        layout = self.resolved_layout(self.key_properties)
+        existing = self._get_bigquery_client().get_table(target.as_ref())
+        if not layout.matches_table(existing):
+            raise RuntimeError(
+                f"Cannot overwrite {target}: its existing BigQuery partitioning or clustering "
+                "does not match the configured layout. This target requires an explicit table "
+                "migration for physical layout changes. Migrate (or intentionally drop and "
+                "recreate) the destination table, then rerun the pipeline."
+            )
+
+    def _validate_staging_template(self) -> None:
+        """Prevent streaming to a deleted and immediately recreated staging table."""
+        if self.config.get("method", "storage_write_api") not in {
+            "storage_write_api", "streaming_insert"
+        }:
+            return
+        template = self.config.get(
+            "temporary_table_name_template", "{table_name}__{timestamp}__{uuid}"
+        )
+        if not any(
+            field == "uuid" and not spec and conversion is None
+            for _, field, spec, conversion in Formatter().parse(template)
+        ):
+            raise ValueError(
+                "Streaming upsert/overwrite temporary_table_name_template must include "
+                "an unmodified {uuid} placeholder to prevent staging-table name reuse."
+            )
+
+    def _temporary_table_name(self) -> str:
+        """Return the configured temporary table name for upsert/overwrite staging."""
+        template = self.config.get(
+            "temporary_table_name_template",
+            "{table_name}__{timestamp}__{uuid}",
+        )
+        formatted = template.format(
+            table_name=self.table_name,
+            timestamp=time.strftime("%Y%m%d%H%M%S"),
+            uuid=uuid.uuid4().hex,
+        )
+        return re.sub(r"[^a-zA-Z0-9_]", "_", formatted)
+
+    def _transformed_key_properties(self, key_properties: Sequence[str] | None) -> list[str] | None:
+        """Return key properties as BigQuery column names for the active strategy."""
+        if not key_properties:
+            return None
+        if not self.apply_transforms:
+            return list(key_properties)
+        transforms = {**self.table.transforms, "quote": False}
+        return [transform_column_name(key, **transforms) for key in key_properties]
+
+    def _target_key_properties(self, key_properties: Sequence[str] | None) -> list[str]:
+        """Return SDK validation keys for the transformed target record shape."""
+        if not self.apply_transforms:
+            return []
+        return self._transformed_key_properties(key_properties) or []
+
     def _is_upsert_candidate(self) -> bool:
         """Determine if this stream is an upsert candidate based on user configuration."""
-        upsert_selection = self.config.get("upsert", False)
-        upsert_candidate = False
-        if isinstance(upsert_selection, list):
-            selection: str
-            for selection in upsert_selection:
-                invert = selection.startswith("!")
-                if invert:
-                    selection = selection[1:]
-                if fnmatch(self.stream_name, selection):
-                    upsert_candidate = True ^ invert
-        elif upsert_selection:
-            upsert_candidate = True
-        return upsert_candidate
+        return selection_matches(self.config.get("upsert", False), self.stream_name)
 
     def _is_overwrite_candidate(self) -> bool:
         """Determine if this stream is an overwrite candidate based on user configuration."""
-        overwrite_selection = self.config.get("overwrite", False)
-        overwrite_candidate = False
-        if isinstance(overwrite_selection, list):
-            selection: str
-            for selection in overwrite_selection:
-                invert = selection.startswith("!")
-                if invert:
-                    selection = selection[1:]
-                if fnmatch(self.stream_name, selection):
-                    overwrite_candidate = True ^ invert
-        elif overwrite_selection:
-            overwrite_candidate = True
-        return overwrite_candidate
+        return selection_matches(self.config.get("overwrite", False), self.stream_name)
 
     def _is_dedupe_before_upsert_candidate(self) -> bool:
         """Determine if this stream is a dedupe before upsert candidate based on user configuration."""
         # TODO: we can enable this for `overwrite` too if we want but the purpose would
         # be less for functional reasons (merge constraints) and more for convenience
-        dedupe_before_upsert_selection = self.config.get("dedupe_before_upsert", False)
-        dedupe_before_upsert_candidate = False
-        if isinstance(dedupe_before_upsert_selection, list):
-            selection: str
-            for selection in dedupe_before_upsert_selection:
-                invert = selection.startswith("!")
-                if invert:
-                    selection = selection[1:]
-                if fnmatch(self.stream_name, selection):
-                    dedupe_before_upsert_candidate = True ^ invert
-        elif dedupe_before_upsert_selection:
-            dedupe_before_upsert_candidate = True
-        return dedupe_before_upsert_candidate
+        return selection_matches(
+            self.config.get("dedupe_before_upsert", False),
+            self.stream_name,
+        )
 
     @property
     def table_name(self) -> str:
         """Returns the table name."""
-        return self.stream_name.lower().replace("-", "_").replace(".", "_")
+        return re.sub(r"[^a-z0-9_]", "_", self.stream_name.lower())
 
     @property
     def max_size(self) -> int:
@@ -430,7 +746,30 @@ class BaseBigQuerySink(BatchSink):
     def _validate_and_parse(self, record: dict) -> dict:
         return record
 
-    def preprocess_record(self, record: Dict[str, Any], context: Dict[str, Any]) -> Dict[str, Any]:
+    def _singer_validate_message(self, record: dict) -> None:
+        """Validate key properties against the transformed target record shape."""
+        if self.apply_transforms:
+            super()._singer_validate_message(record)
+            return
+        if not self._input_key_properties:
+            return
+        data = record.get("data")
+        if isinstance(data, str):
+            try:
+                data = json.loads(data)
+            except json.JSONDecodeError:
+                data = {}
+        if not isinstance(data, dict) or any(
+            key_property not in data for key_property in self._input_key_properties
+        ):
+            msg = (
+                "Record is missing one or more key_properties. \n"
+                f"Key Properties: {self._input_key_properties}, "
+                f"Record Keys: {list(data.keys()) if isinstance(data, dict) else list(record.keys())}"
+            )
+            raise MissingKeyPropertiesError(msg)
+
+    def preprocess_record(self, record: dict[str, Any], context: dict[str, Any]) -> dict[str, Any]:
         """Preprocess a record before writing it to the sink."""
         metadata = {
             k: record.pop(k, None)
@@ -451,103 +790,165 @@ class BaseBigQuerySink(BatchSink):
         wait=wait_fixed(1),
         reraise=True,
     )
-    def create_target(self, key_properties: Optional[List[str]] = None) -> None:
+    def create_target(self, key_properties: Sequence[str] | None = None) -> bool:
         """Create the table in BigQuery."""
-        kwargs = {"table": {}, "dataset": {}}
-        # Table opts
-        if key_properties and self.config.get("cluster_on_key_properties", False):
-            kwargs["table"]["clustering_fields"] = key_properties[:4]
-        partition_grain: str = self.config.get("partition_granularity")
-        if partition_grain:
-            kwargs["table"]["time_partitioning"] = TimePartitioning(
-                type_=PARTITION_STRATEGY[partition_grain.upper()],
-                field="_sdc_batched_at",
-            )
+        layout = self.resolved_layout(key_properties)
+        kwargs: dict[str, dict[str, Any]] = {"table": layout.table_options(), "dataset": {}}
         # Dataset opts
         location: str = self.config.get(
             "location", BigQueryTable.default_dataset_options()["location"]
         )
         kwargs["dataset"]["location"] = location
         # Create the table
-        self.table.create_table(self.client, self.apply_transforms, **kwargs)
+        is_created = self.table.create_table(self.client, self.apply_transforms, **kwargs)
         if self.generate_view:
-            self.client.query(
+            self._run_query(
+                self.client,
                 self.table.schema_translator.generate_view_statement(
                     self.table,
-                )
-            ).result()
+                ),
+            )
+
+        return is_created
 
     def update_schema(self) -> None:
         """Update the target schema in BigQuery."""
         pass
 
+    def _get_bigquery_client(self) -> bigquery.Client:
+        # If gcs_stage method was used, self.client is probably
+        # an instance of storage.Client, instead of bigquery.Client
+        return (
+            self.client
+            if isinstance(self.client, bigquery.Client)
+            else bigquery_client_factory(self._credentials)
+        )
+
+    def _run_query(self, client: bigquery.Client, sql: str) -> None:
+        """Submit and wait for DDL/DML using bounded client waits."""
+        timeout = self.config.get("timeout", 600)
+        if isinstance(timeout, bool) or not isinstance(timeout, int) or timeout <= 0:
+            raise ValueError("timeout must be a positive integer number of seconds")
+        job_id = f"target_bigquery_{uuid.uuid4().hex}"
+        project = getattr(client, "project", "unavailable")
+        location = getattr(client, "location", None) or "unavailable"
+        self.logger.info(
+            "Submitting BigQuery query (job_id=%s, project=%s, location=%s).",
+            job_id,
+            project,
+            location,
+        )
+        job = None
+        try:
+            # A known ID permits reconciliation even when submission loses its response.
+            job = client.query(sql, job_id=job_id, job_retry=None, timeout=timeout)
+            job.result(timeout=timeout)
+        except Exception:
+            self.logger.error(
+                "BigQuery query failed or wait expired (job_id=%s, project=%s, location=%s). Remote completion may be unknown; reconcile this job before restarting. State will not advance.",
+                getattr(job, "job_id", job_id),
+                project,
+                getattr(job, "location", None) or location,
+            )
+            raise
+
     def pre_state_hook(self) -> None:
-        """Called before state is emitted to stdout."""
-        pass
+        # if we have a merge_target we need to merge the table before writing out state
+        # otherwise we might end up with state being moved forward without data being written.
+        if self.merge_target:
+            self.merge_table(bigquery_client=self._get_bigquery_client())
+            self._create_overwrite_table()
 
     @staticmethod
     @abstractmethod
     def worker_cls_factory(
-        worker_executor_cls: Type["Process"], config: Dict[str, Any]
-    ) -> Union[Type[BaseWorker], Type["Process"]]:
+        worker_executor_cls: type["Process"], config: dict[str, Any]
+    ) -> type[BaseWorker] | type["Process"]:
         """Return a worker class for the given parallelization type."""
         raise NotImplementedError
+
+    def merge_table(self, bigquery_client: bigquery.Client) -> None:
+        merge_target = self.merge_target
+        if merge_target is None:
+            raise RuntimeError("merge_table called without a merge target")
+
+        target = bigquery_client.get_table(merge_target.as_ref())
+        ordering_columns = ["_sdc_extracted_at", "_sdc_received_at"]
+        tmp, ctas_tmp = None, "SELECT 1 AS _no_op"
+        if self._is_dedupe_before_upsert_candidate():
+            # We can't use MERGE with a non-unique key, so we need to dedupe the temp table into
+            # a _SESSION scoped intermediate table.
+            tmp = f"{merge_target.name}__tmp"
+            dedupe_query = (
+                f"SELECT * FROM {self.table.get_escaped_name()} "
+                f"QUALIFY ROW_NUMBER() OVER (PARTITION BY {', '.join(f'`{p}`' for p in self.key_properties)} "
+                f"ORDER BY {', '.join(f'{c} DESC' for c in ordering_columns)}) = 1"
+            )
+            ctas_tmp = f"CREATE OR REPLACE TEMP TABLE `{tmp}` AS {dedupe_query}"
+        source_columns = {
+            field.name for field in self.table.get_resolved_schema(self.apply_transforms)
+        }
+        target_columns = [field.name for field in target.schema if field.name in source_columns]
+        if not target_columns:
+            raise RuntimeError("merge_table called without shared source and target columns")
+        key_properties = self.key_properties or []
+        if not key_properties:
+            raise RuntimeError("merge_table called without key properties")
+        missing_keys = [field for field in key_properties if field not in target_columns]
+        if missing_keys:
+            raise RuntimeError(
+                "merge_table key properties missing from shared schema: " + ", ".join(missing_keys)
+            )
+        merge_clause = (
+            f"MERGE `{merge_target}` AS target USING `{tmp or self.table}` AS source ON "
+            + " AND ".join(
+                f"(target.`{field}` = source.`{field}` OR "
+                f"(target.`{field}` IS NULL AND source.`{field}` IS NULL))"
+                for field in key_properties
+            )
+        )
+        update_columns = [field for field in target_columns if field not in key_properties]
+        update_clause = (
+            "UPDATE SET "
+            + ", ".join(f"target.`{field}` = source.`{field}`" for field in update_columns)
+            if update_columns
+            else None
+        )
+        insert_clause = (
+            f"INSERT ({', '.join(f'`{field}`' for field in target_columns)}) "
+            f"VALUES ({', '.join(f'source.`{field}`' for field in target_columns)})"
+        )
+        matched_clause = f"WHEN MATCHED THEN {update_clause} " if update_clause else ""
+        self._run_query(
+            bigquery_client,
+            f"{ctas_tmp}; {merge_clause} "
+            f"{matched_clause}"
+            f"WHEN NOT MATCHED THEN {insert_clause}; "
+            f"DROP TABLE IF EXISTS {self.table.get_escaped_name()};",
+        )
 
     def clean_up(self) -> None:
         """Clean up the target table."""
         # If gcs_stage method was used, self.client is probably
         # an instance of storage.Client, instead of bigquery.Client
-        bigquery_client = (
-            self.client
-            if isinstance(self.client, bigquery.Client)
-            else bigquery_client_factory(self._credentials)
-        )
+        bigquery_client = self._get_bigquery_client()
         if self.merge_target is not None:
             # We must merge the temp table into the target table.
-            target = self.merge_target.as_table()
-            date_columns = ["_sdc_extracted_at", "_sdc_received_at"]
-            tmp, ctas_tmp = None, "SELECT 1 AS _no_op"
-            if self._is_dedupe_before_upsert_candidate():
-                # We can't use MERGE with a non-unique key, so we need to dedupe the temp table into
-                # a _SESSION scoped intermediate table.
-                tmp = f"{self.merge_target.name}__tmp"
-                dedupe_query = (
-                    f"SELECT * FROM {self.table.get_escaped_name()} "
-                    f"QUALIFY ROW_NUMBER() OVER (PARTITION BY {', '.join(self.key_properties)} "
-                    f"ORDER BY COALESCE({', '.join(date_columns)}) DESC) = 1"
-                )
-                ctas_tmp = f"CREATE OR REPLACE TEMP TABLE `{tmp}` AS {dedupe_query}"
-            merge_clause = (
-                f"MERGE `{self.merge_target}` AS target USING `{tmp or self.table}` AS source ON "
-                + " AND ".join(f"target.`{f}` = source.`{f}`" for f in self.key_properties)
-            )
-            update_clause = "UPDATE SET " + ", ".join(
-                f"target.`{f.name}` = source.`{f.name}`" for f in target.schema
-            )
-            insert_clause = (
-                f"INSERT ({', '.join(f'`{f.name}`' for f in target.schema)}) "
-                f"VALUES ({', '.join(f'source.`{f.name}`' for f in target.schema)})"
-            )
-            bigquery_client.query(
-                f"{ctas_tmp}; {merge_clause} "
-                f"WHEN MATCHED THEN {update_clause} "
-                f"WHEN NOT MATCHED THEN {insert_clause}; "
-                f"DROP TABLE IF EXISTS {self.table.get_escaped_name()};"
-            ).result()
+            self.merge_table(bigquery_client=bigquery_client)
             self.table = self.merge_target
             self.merge_target = None
         elif self.overwrite_target is not None:
             # We must overwrite the target table with the temp table.
-            # Do it in a transaction to avoid partial writes.
-            target = self.overwrite_target.as_table()
-            bigquery_client.query(
-                f"DROP TABLE IF EXISTS {self.overwrite_target.get_escaped_name()}; CREATE TABLE"
-                f" {self.overwrite_target.get_escaped_name()} AS SELECT * FROM"
-                f" {self.table.get_escaped_name()}; DROP TABLE IF EXISTS"
-                f" {self.table.get_escaped_name()};"
-            ).result()
-            self.table = self.merge_target
-            self.merge_target = None
+            layout = self.resolved_layout(self.key_properties)
+            self._run_query(
+                bigquery_client,
+                f"{layout.overwrite_ddl(self.overwrite_target, self.table)}; DROP TABLE IF EXISTS"
+                f" {self.table.get_escaped_name()};",
+            )
+            self.table = self.overwrite_target
+            self.overwrite_target = None
+
+        super().clean_up()
 
 
 class Denormalized:
@@ -562,31 +963,40 @@ class Denormalized:
         wait=wait_fixed(1),
         reraise=True,
     )
-    def update_schema(self: BaseBigQuerySink) -> None:
+    def update_schema(self) -> None:
         """Update the target schema."""
-        table = self.table.as_table()
+        sink = cast(BaseBigQuerySink, self)
+        bigquery_client = sink._get_bigquery_client()
+        table = bigquery_client.get_table(sink.table.as_ref())
+        sink._validate_nested_schema(table.schema)
         current_schema = table.schema[:]
         mut_schema = table.schema[:]
-        for expected_field in self.table.get_resolved_schema(self.apply_transforms):
+        for expected_field in sink.table.get_resolved_schema(sink.apply_transforms):
             if not any(field.name == expected_field.name for field in current_schema):
                 mut_schema.append(expected_field)
         if len(mut_schema) > len(current_schema):
             table.schema = mut_schema
-            self.client.update_table(
+            bigquery_client.update_table(
                 table,
                 ["schema"],
                 retry=bigquery.DEFAULT_RETRY.with_timeout(15),
             )
 
     def preprocess_record(
-        self: BaseBigQuerySink, record: Dict[str, Any], context: Dict[str, Any]
-    ) -> Dict[str, Any]:
+        self,
+        record: dict[str, Any],
+        context: dict[str, Any],
+    ) -> dict[str, Any]:
         """Preprocess a record before writing it to the sink."""
-        return self.table.schema_translator.translate_record(record)
+        sink = cast(BaseBigQuerySink, self)
+        try:
+            return sink.table.schema_translator.translate_record(record)
+        except ValueError as exc:
+            raise ValueError(f"Stream {sink.stream_name!r}: {exc}") from exc
 
 
 @contextmanager
-def augmented_syspath(new_paths: Optional[Iterable[str]] = None):
+def augmented_syspath(new_paths: Iterable[str] | None = None):
     """Context manager to temporarily add paths to sys.path."""
     original_sys_path = sys.path
     if new_paths is not None:
@@ -627,7 +1037,7 @@ def storage_client_factory(
 ) -> bigquery_storage_v1.BigQueryWriteClient:
     """Get a BigQuery Storage Write client."""
     if creds.path:
-        return bigquery_storage_v1.BigQueryWriteClient.from_service_account_file(creds.path)
+        return bigquery_storage_v1.BigQueryWriteClient.from_service_account_file(str(creds.path))
     elif creds.json:
         return bigquery_storage_v1.BigQueryWriteClient.from_service_account_info(
             json.loads(creds.json)
@@ -640,7 +1050,7 @@ class _FieldProjection:
     projection: str
     alias: str
 
-    def as_sql(self) -> str:
+    def to_sql(self) -> str:
         """Return the SQL representation of this projection"""
         return f"{self.projection} as {self.alias.lstrip()},\n"
 
@@ -652,22 +1062,24 @@ class SchemaTranslator:
 
     def __init__(
         self,
-        schema: Dict[str, Any],
-        transforms: Dict[str, bool],
+        schema: dict[str, Any],
+        transforms: dict[str, bool],
         resolver_version: SchemaResolverVersion = SchemaResolverVersion.V1,
+        timestamp_format: str | None = None,
     ) -> None:
         self.schema = schema
         self.transforms = transforms
         self.resolver_version = resolver_version
+        self.timestamp_format = timestamp_format
         # Used by fixed schema strategy where we defer transformation
         # to the view statement
-        self._translated_schema = None
+        self._translated_schema: list[SchemaField] | None = None
         # Used by the denormalized strategy where we eagerly transform
         # the target schema
-        self._translated_schema_transformed = None
+        self._translated_schema_transformed: list[SchemaField] | None = None
 
     @property
-    def translated_schema(self) -> List[SchemaField]:
+    def translated_schema(self) -> list[SchemaField]:
         """Translate the schema into a BigQuery schema."""
         if not self._translated_schema:
             self._translated_schema = [
@@ -677,48 +1089,119 @@ class SchemaTranslator:
         return self._translated_schema
 
     @property
-    def translated_schema_transformed(self) -> List[SchemaField]:
+    def translated_schema_transformed(self) -> list[SchemaField]:
         """Translate the schema into a BigQuery schema using the SchemaTranslator `transforms`."""
         if not self._translated_schema_transformed:
-            self._translated_schema_transformed = [
-                self._jsonschema_property_to_bigquery_column(
-                    transform_column_name(name, **self.transforms), contents
-                )
-                for name, contents in self.schema.get("properties", {}).items()
-            ]
+            self.validate_transform_collisions()
+
+            def transform(fields: Sequence[SchemaField], path: str) -> list[SchemaField]:
+                names = self._transformed_names((field.name for field in fields), path)
+                # Physical columns are case-insensitive; JSON document keys are not.
+                sources: dict[str, str] = {}
+                ascii_lower = str.maketrans("ABCDEFGHIJKLMNOPQRSTUVWXYZ", "abcdefghijklmnopqrstuvwxyz")
+                for name in names.values():
+                    key = name.translate(ascii_lower)
+                    if key in sources:
+                        raise ValueError(
+                            f"Physical column case collision at {path}: {sources[key]!r} and "
+                            f"{name!r} differ only by ASCII case. BigQuery column names are "
+                            "case-insensitive. Rename the source fields to distinct names."
+                        )
+                    sources[key] = name
+                result = []
+                for field in fields:
+                    definition = dict(field.to_api_repr())
+                    definition["name"] = names[field.name]
+                    if field.fields:
+                        definition["fields"] = [
+                            child.to_api_repr()
+                            for child in transform(field.fields, f"{path}[{field.name!r}]")
+                        ]
+                    result.append(SchemaField.from_api_repr(definition))
+                return result
+
+            self._translated_schema_transformed = transform(self.translated_schema, "$")
+
         return self._translated_schema_transformed
 
-    def translate_record(self, record: dict) -> dict:
-        """Translate a record using the SchemaTranslator `transforms`."""
+    def _transformed_names(self, names: Iterable[str], path: str) -> dict[str, str]:
+        transformed = {}
+        sources: dict[str, str] = {}
+        for name in names:
+            target = transform_column_name(name, **{**self.transforms, "quote": False})
+            if "`" in name:
+                raise ValueError(
+                    f"Invalid physical column name at {path}: {name!r} contains backticks. "
+                    "Rename the source key; column_name_transforms.quote applies to SQL only."
+                )
+            if target in sources:
+                raise ValueError(
+                    f"Column transform collision at {path}: {sources[target]!r} and "
+                    f"{name!r} both map to {target!r}. Rename the source keys or "
+                    "change column_name_transforms."
+                )
+            sources[target] = name
+            transformed[name] = target
+        return transformed
+
+    def validate_transform_collisions(self) -> None:
+        """Reject ambiguous declared names before creating or updating a destination."""
+        if not self.transforms:
+            return
+
+        def validate(schema: Any, path: str) -> None:
+            if not isinstance(schema, dict):
+                return
+            properties = schema.get("properties", {})
+            self._transformed_names(properties, path)
+            for name, child in properties.items():
+                validate(child, f"{path}[{name!r}]")
+            items = schema.get("items")
+            for child in items if isinstance(items, list) else [items]:
+                validate(child, f"{path}[]")
+            for keyword in ("anyOf", "oneOf", "allOf"):
+                for child in schema.get(keyword, []):
+                    validate(child, path)
+            validate(schema.get("additionalProperties"), f"{path}.*")
+
+        validate(self.schema, "$")
+
+    def translate_record(self, record: dict, path: str = "$") -> dict:
+        """Transform record keys, rejecting collisions without changing the input."""
         if not self.transforms:
             return record
-        output = dict(
-            [
-                (transform_column_name(k, **{**self.transforms, "quote": False}), v)
-                for k, v in record.items()
-            ]
-        )
-        for k, v in output.items():
-            if isinstance(v, list):
-                for i, inner in enumerate(v):
-                    if isinstance(inner, dict):
-                        output[k][i] = self.translate_record(inner)
-            if isinstance(v, dict):
-                output[k] = self.translate_record(v)
-        return output
+        names = self._transformed_names(record, path)
+
+        def translate(value: Any, child_path: str) -> Any:
+            if isinstance(value, dict):
+                return self.translate_record(value, child_path)
+            if isinstance(value, list):
+                return [
+                    self.translate_record(item, f"{child_path}[{i}]")
+                    if isinstance(item, dict)
+                    else item
+                    for i, item in enumerate(value)
+                ]
+            return value
+
+        return {
+            names[name]: translate(value, f"{path}[{name!r}]") for name, value in record.items()
+        }
 
     def generate_view_statement(self, table_name: BigQueryTable) -> str:
         """Generate a CREATE VIEW statement for the SchemaTranslator `schema`."""
         projection = ""
         for field_ in self.translated_schema[:]:
+            if field_.name.startswith("_sdc_") and field_.name not in SDC_FIELDS:
+                continue
             if field_.mode == "REPEATED":
                 projection += indent(self._wrap_json_array(field_, path="$", depth=1), " " * 4)
             else:
-                projection += indent(self._bigquery_field_to_projection(field_).as_sql(), " " * 4)
+                projection += indent(self._bigquery_field_to_projection(field_).to_sql(), " " * 4)
 
         return (
-            f"CREATE OR REPLACE VIEW {table_name.get_escaped_name('_view')} AS \nSELECT"
-            f" \n{projection} FROM {table_name.get_escaped_name()}"
+            f"CREATE OR REPLACE VIEW {table_name.get_escaped_name('_view')} AS\nSELECT"
+            f"\n{projection} FROM {table_name.get_escaped_name()}"
         )
 
     def _jsonschema_property_to_bigquery_column(
@@ -732,82 +1215,122 @@ class SchemaTranslator:
         resolved. Most of the time this is fine but for the sake of consistency, we default to v1.
         """
         if self.resolver_version == SchemaResolverVersion.V1:
-            # This is the original resolver, which is used by the denormalized strategy
-            if "anyOf" in schema_property and len(schema_property["anyOf"]) > 0:
-                # I have only seen this used in the wild with tap-salesforce, which
-                # is incidentally an important one so lets handle the anyOf case
-                # by giving the 0th index priority.
-                property_type = schema_property["anyOf"][0].get("type", "string")
-                property_format = schema_property["anyOf"][0].get("format", None)
-            else:
-                property_type = schema_property.get("type", "string")
-                property_format = schema_property.get("format", None)
+            return self._jsonschema_property_to_bigquery_column_v1(name, schema_property)
+        elif self.resolver_version == SchemaResolverVersion.V2:
+            return self._jsonschema_property_to_bigquery_column_v2(name, schema_property)
+        else:
+            raise ValueError(f"Invalid resolver version: {self.resolver_version}")
+
+    @staticmethod
+    def _property_type_and_format(
+        schema_property: dict, *, require_type: bool
+    ) -> tuple[str | list[str], str | None]:
+        """Return the JSON Schema type and format using the first anyOf option."""
+        any_of = schema_property.get("anyOf")
+        if any_of:
+            return any_of[0].get("type", "string"), any_of[0].get("format")
+
+        if require_type:
+            return schema_property["type"], schema_property.get("format")
+
+        return schema_property.get("type", "string"), schema_property.get("format")
+
+    def _jsonschema_property_to_bigquery_column_v1(
+        self, name: str, schema_property: dict
+    ) -> SchemaField:
+        """Translate a property using the original strict resolver."""
+        property_type, property_format = self._property_type_and_format(
+            schema_property, require_type=False
+        )
+
+        if "array" in property_type:
+            return self._array_jsonschema_property_to_bigquery_column(
+                name,
+                schema_property,
+                fallback_on_untyped_items=False,
+                fallback_on_pattern_properties=False,
+            )
+
+        if "object" in property_type:
+            return self._translate_record_to_bigquery_schema(name, schema_property)
+
+        result_type = bigquery_type(property_type, property_format)
+        return SchemaField(name, result_type, "NULLABLE")
+
+    def _jsonschema_property_to_bigquery_column_v2(
+        self, name: str, schema_property: dict
+    ) -> SchemaField:
+        """Translate a property using the lenient JSON fallback resolver."""
+        try:
+            property_type, property_format = self._property_type_and_format(
+                schema_property, require_type=True
+            )
 
             if "array" in property_type:
-                if "items" not in schema_property:
-                    return SchemaField(name, "JSON", "REPEATED")
-                items_schema: dict = schema_property["items"]
-                items_type = bigquery_type(items_schema["type"], items_schema.get("format", None))
-                if items_type == "record":
-                    return self._translate_record_to_bigquery_schema(name, items_schema, "REPEATED")
-                return SchemaField(name, items_type, "REPEATED")
-            elif "object" in property_type:
-                return self._translate_record_to_bigquery_schema(name, schema_property)
-            else:
-                result_type = bigquery_type(property_type, property_format)
-                return SchemaField(name, result_type, "NULLABLE")
-        elif self.resolver_version == SchemaResolverVersion.V2:
-            # This is the new resolver, which is far more lenient and falls back to JSON
-            # if it doesn't know how to translate a property.
-            try:
-                if "anyOf" in schema_property and len(schema_property["anyOf"]) > 0:
-                    # I have only seen this used in the wild with tap-salesforce, which
-                    # is incidentally an important one so lets handle the anyOf case
-                    # by giving the 0th index priority.
-                    property_type = schema_property["anyOf"][0].get("type", "string")
-                    property_format = schema_property["anyOf"][0].get("format", None)
-                else:
-                    property_type = schema_property["type"]
-                    property_format = schema_property.get("format", None)
+                return self._array_jsonschema_property_to_bigquery_column(
+                    name,
+                    schema_property,
+                    fallback_on_untyped_items=True,
+                    fallback_on_pattern_properties=True,
+                )
 
-                if "array" in property_type:
-                    if "items" not in schema_property or "type" not in schema_property["items"]:
-                        return SchemaField(name, "JSON", "REPEATED")
-                    items_schema: dict = schema_property["items"]
-                    if "patternProperties" in items_schema:
-                        return SchemaField(name, "JSON", "REPEATED")
-                    items_type = bigquery_type(
-                        items_schema["type"], items_schema.get("format", None)
-                    )
-                    if items_type == "record":
-                        return self._translate_record_to_bigquery_schema(
-                            name, items_schema, "REPEATED"
-                        )
-                    return SchemaField(name, items_type, "REPEATED")
-                elif "object" in property_type:
-                    if (
-                        "properties" not in schema_property
-                        or len(schema_property["properties"]) == 0
-                        or "patternProperties" in schema_property
-                    ):
-                        return SchemaField(name, "JSON", "NULLABLE")
-                    return self._translate_record_to_bigquery_schema(name, schema_property)
-                else:
-                    if "patternProperties" in schema_property:
-                        return SchemaField(name, "JSON", "NULLABLE")
-                    result_type = bigquery_type(property_type, property_format)
-                    return SchemaField(name, result_type, "NULLABLE")
-            except Exception:
+            if "object" in property_type:
+                if self._v2_object_should_fallback_to_json(schema_property):
+                    return SchemaField(name, "JSON", "NULLABLE")
+                return self._translate_record_to_bigquery_schema(name, schema_property)
+
+            if "patternProperties" in schema_property:
                 return SchemaField(name, "JSON", "NULLABLE")
+
+            result_type = bigquery_type(property_type, property_format)
+            return SchemaField(name, result_type, "NULLABLE")
+        except Exception:
+            return SchemaField(name, "JSON", "NULLABLE")
+
+    def _array_jsonschema_property_to_bigquery_column(
+        self,
+        name: str,
+        schema_property: dict,
+        *,
+        fallback_on_untyped_items: bool,
+        fallback_on_pattern_properties: bool,
+    ) -> SchemaField:
+        """Translate an array property into a repeated BigQuery field."""
+        if "items" not in schema_property:
+            return SchemaField(name, "JSON", "REPEATED")
+
+        items_schema: dict = schema_property["items"]
+        if fallback_on_untyped_items and "type" not in items_schema:
+            return SchemaField(name, "JSON", "REPEATED")
+
+        if fallback_on_pattern_properties and "patternProperties" in items_schema:
+            return SchemaField(name, "JSON", "REPEATED")
+
+        items_type = bigquery_type(items_schema["type"], items_schema.get("format"))
+        if items_type == "record":
+            return self._translate_record_to_bigquery_schema(name, items_schema, "REPEATED")
+        return SchemaField(name, items_type, "REPEATED")
+
+    @staticmethod
+    def _v2_object_should_fallback_to_json(schema_property: dict) -> bool:
+        """Return whether the v2 resolver should keep an object as JSON."""
+        return (
+            "properties" not in schema_property
+            or len(schema_property["properties"]) == 0
+            or "patternProperties" in schema_property
+        )
 
     def _translate_record_to_bigquery_schema(
         self, name: str, schema_property: dict, mode: str = "NULLABLE"
     ) -> SchemaField:
         """Translate a JSON schema record into a BigQuery schema."""
-        fields = [
-            self._jsonschema_property_to_bigquery_column(col, t)
-            for col, t in schema_property.get("properties", {}).items()
-        ]
+        properties = list(schema_property.get("properties", {}).items())
+
+        # If no properties defined, store as JSON instead of RECORD
+        if len(properties) == 0:
+            return SchemaField(name, "JSON", mode)
+
+        fields = [self._jsonschema_property_to_bigquery_column(col, t) for col, t in properties]
         return SchemaField(name, "RECORD", mode, fields=fields)
 
     def _bigquery_field_to_projection(
@@ -815,7 +1338,7 @@ class SchemaTranslator:
     ) -> _FieldProjection:
         """Translate a BigQuery schema field into a SQL projection."""
         # Pass-through _sdc columns into the projection as-is
-        if field.name.startswith("_sdc_"):
+        if field.name in SDC_FIELDS:
             return _FieldProjection(field.name, field.name)
 
         scalar = f"{base}.{field.name}"
@@ -831,8 +1354,8 @@ class SchemaTranslator:
                             (
                                 self._bigquery_field_to_projection(
                                     f, path=from_base, depth=depth + 1, base=base
-                                ).as_sql()
-                                if not f.mode == "REPEATED"
+                                ).to_sql()
+                                if f.mode != "REPEATED"
                                 else self._wrap_json_array(
                                     f, path=from_base, depth=depth, base=base
                                 )
@@ -879,19 +1402,26 @@ class SchemaTranslator:
         self, field: SchemaField, path: str, depth: int = 0, base: str = "data"
     ) -> str:
         """Translate a BigQuery schema field into a SQL projection for a repeated field."""
-        _v = self._bigquery_field_to_projection(
-            field, path="$", depth=depth, base=f"{field.name}__rows"
+        row_base = f"{field.name}__rows"
+        _v = (
+            self._bigquery_field_to_projection(field, path="$", depth=depth, base=row_base)
+            if field.field_type.upper() == "RECORD"
+            else self._bigquery_array_element_projection(field, depth=depth, base=row_base)
         )
-        v = _v.as_sql().rstrip(", \n")
+        v = _v.to_sql().rstrip(", \n")
         return (" " * depth * 2) + indent(
-            dedent(f"""
+            dedent(
+                f"""
         ARRAY(
             SELECT {v}
             FROM UNNEST(
                 JSON_QUERY_ARRAY({base}, '{path}.{field.name}')
             ) AS {field.name}__rows
             WHERE {_v.projection} IS NOT NULL
-        """ + (" " * depth * 2) + f") AS {field.name},\n").lstrip(),
+        """
+                + (" " * depth * 2)
+                + f") AS {transform_column_name(field.name, **self.transforms)},\n"
+            ).lstrip(),
             " " * depth * 2,
         )
 
@@ -899,31 +1429,57 @@ class SchemaTranslator:
         self, field: SchemaField, path: str = "$", base: str = "data"
     ) -> _FieldProjection:
         """Translate a BigQuery schema field into a SQL projection for a nullable field."""
+        json_path = f"{path}.{field.name}"
+        value = f"JSON_VALUE({base}, '{json_path}')"
+        query = f"JSON_QUERY({base}, '{json_path}')"
+        return self._json_scalar_projection(field, value, query)
+
+    def _bigquery_array_element_projection(
+        self, field: SchemaField, depth: int, base: str
+    ) -> _FieldProjection:
+        """Translate a repeated scalar BigQuery field from a JSON array element."""
+        value = f"JSON_VALUE({base}, '$')"
+        query = f"JSON_QUERY({base}, '$')"
+        projection = self._json_scalar_projection(field, value, query)
+        return _FieldProjection((" " * depth * 2) + projection.projection, projection.alias)
+
+    def _json_scalar_projection(
+        self,
+        field: SchemaField,
+        value_expression: str,
+        query_expression: str,
+    ) -> _FieldProjection:
+        """Translate a JSON scalar extraction expression into a typed SQL projection."""
         typ = field.field_type.upper()
+        alias = f" {transform_column_name(field.name, **self.transforms)}"
         if typ == "STRING":
+            return _FieldProjection(value_expression, alias)
+        if typ == "JSON":
+            return _FieldProjection(query_expression, alias)
+        if typ == "TIMESTAMP" and self.timestamp_format:
+            escaped_format = self.timestamp_format.replace("'", "''")
             return _FieldProjection(
-                f"JSON_VALUE({base}, '{path}.{field.name}')",
-                f" {transform_column_name(field.name, **self.transforms)}",
+                f"PARSE_TIMESTAMP('{escaped_format}', {value_expression})",
+                alias,
             )
         if typ == "FLOAT":
             typ = "FLOAT64"
         if typ in ("INT", "INTEGER"):
             typ = "INT64"
-        return _FieldProjection(
-            f"CAST(JSON_VALUE({base}, '{path}.{field.name}') as {typ})",
-            f" {transform_column_name(field.name, **self.transforms)}",
-        )
+        return _FieldProjection(f"CAST({value_expression} as {typ})", alias)
 
 
 class Compressor:
     """Compresses streams of bytes using gzip."""
 
     def __init__(self) -> None:
-        """Initialize the compressor."""
+        self._buffer: IO[bytes] | BytesIO | None
         self._compressor = None
+        self._gzip: IO[bytes] | gzip.GzipFile
         self._closed = False
         if shutil.which("gzip") is not None:
-            self._buffer = TemporaryFile()
+            # The buffer outlives __init__ and is closed explicitly in __del__.
+            self._buffer = TemporaryFile()  # noqa: SIM115
             self._compressor = Popen(["gzip", "-"], stdin=PIPE, stdout=self._buffer)
             if self._compressor.stdin is None:
                 raise RuntimeError("gzip stdin is None")
@@ -941,7 +1497,7 @@ class Compressor:
     def flush(self) -> None:
         """Flush the compressor buffer."""
         self._gzip.flush()
-        self._buffer.flush()
+        self.buffer.flush()
 
     def close(self) -> None:
         """Close the compressor and wait for the gzip process to finish."""
@@ -950,8 +1506,8 @@ class Compressor:
         self._gzip.close()
         if self._compressor is not None:
             self._compressor.wait()
-        self._buffer.flush()
-        self._buffer.seek(0)
+        self.buffer.flush()
+        self.buffer.seek(0)
         self._closed = True
 
     def getvalue(self) -> bytes:
@@ -959,41 +1515,42 @@ class Compressor:
         if not self._closed:
             self.close()
         if self._compressor is not None:
-            return self._buffer.read()
-        return self._buffer.getvalue()
+            return self.buffer.read()
+        return self.buffer.getvalue()  # type: ignore
 
-    def getbuffer(self) -> Union[memoryview, mmap.mmap]:
+    def getbuffer(self) -> memoryview | mmap.mmap:
         """Return the compressed buffer as a memoryview or mmap."""
         if not self._closed:
             self.close()
         if self._compressor is not None:
-            return mmap.mmap(self._buffer.fileno(), 0, access=mmap.ACCESS_READ)
-        return self._buffer.getbuffer()
+            return mmap.mmap(self.buffer.fileno(), 0, access=mmap.ACCESS_READ)
+        return self.buffer.getbuffer()  # type: ignore
 
     @property
     def buffer(self) -> IO[bytes]:
         """Return the compressed buffer as a file-like object."""
-        return self._buffer
+        return cast(IO[bytes], self._buffer)
 
     def __del__(self) -> None:
         """Close the compressor and wait for the gzip process to finish. Dereference the buffer."""
+        self._dispose()
+
+    def _dispose(self) -> None:
+        """Release compressor resources."""
         if not self._closed:
             self.close()
-        # close the buffer, ignore error if we have an incremented rc due to memoryview
-        # the gc will take care of the rest when the worker dereferences the buffer
-        try:
-            self._buffer.close()
-        except BufferError:
-            pass
+        # Ignore incremented ref counts from memoryviews; GC will finish cleanup
+        # once the worker dereferences the buffer.
+        with suppress(BufferError):
+            self.buffer.close()
         if self._compressor is not None and self._compressor.poll() is None:
             self._compressor.kill()
             self._compressor.wait()
-        # dereference
         self._buffer = None
 
 
 # pylint: disable=no-else-return,too-many-branches,too-many-return-statements
-def bigquery_type(property_type: List[str], property_format: Optional[str] = None) -> str:
+def bigquery_type(property_type: str | list[str], property_format: str | None = None) -> str:
     """Convert a JSON Schema type to a BigQuery type."""
     if property_format == "date-time":
         return "timestamp"
@@ -1026,8 +1583,13 @@ def transform_column_name(
     lower: bool = False,
     add_underscore_when_invalid: bool = False,
     snake_case: bool = False,
+    replace_period_with_underscore: bool = False,
+    **kwargs,
 ) -> str:
-    """Transform a column name to a valid BigQuery column name."""
+    """Transform a column name to a valid BigQuery column name.
+    kwargs is here to handle unspecified column tranforms, this can become an issue if config is added in main
+    branch but code is versioned to run on an old commit.
+    """
     if snake_case and not lower:
         lower = True
     was_quoted = name.startswith("`") and name.endswith("`")
@@ -1035,10 +1597,11 @@ def transform_column_name(
     if snake_case:
         name = re.sub("((?!^)(?<!_)[A-Z][a-z]+|(?<=[a-z0-9])[A-Z])", r"_\1", name)
     if lower:
-        name = "{}".format(name).lower()
-    if add_underscore_when_invalid:
-        if name[0].isdigit():
-            name = "_{}".format(name)
+        name = f"{name}".lower()
+    if add_underscore_when_invalid and name and name[0].isdigit():
+        name = f"_{name}"
     if quote or was_quoted:
-        name = "`{}`".format(name)
+        name = f"`{name}`"
+    if replace_period_with_underscore:
+        name = name.replace(".", "_")
     return name
