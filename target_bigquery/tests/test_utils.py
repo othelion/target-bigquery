@@ -1,4 +1,4 @@
-from typing import List
+from typing import Any, cast
 
 import pytest
 import singer_sdk.typing as th
@@ -12,6 +12,11 @@ from target_bigquery.core import (
     transform_column_name,
 )
 from target_bigquery.proto_gen import proto_schema_factory_v2
+from target_bigquery.target import TargetBigQuery
+
+
+def test_plugin_version_uses_distribution_name():
+    assert TargetBigQuery.plugin_version != "[could not be detected]"
 
 
 @pytest.mark.parametrize(
@@ -23,6 +28,7 @@ from target_bigquery.proto_gen import proto_schema_factory_v2
         ("ALLCAPS", {"snake_case": True}, "allcaps"),
         ("ALL_CAPS", {"snake_case": True}, "all_caps"),
         ("SalesforceThing__c", {"snake_case": True}, "salesforce_thing__c"),
+        ("column.with.period", {"replace_period_with_underscore": True}, "column_with_period"),
         ("TestColumn", {"lower": True}, "testcolumn"),
         ("TestColumn", {}, "TestColumn"),
         ("`TestColumn`", {}, "`TestColumn`"),
@@ -63,6 +69,7 @@ from target_bigquery.proto_gen import proto_schema_factory_v2
         "snake_case_all_caps",
         "snake_case_all_caps_with_underscore",
         "snake_case_double_underscore",
+        "replace_period_with_underscore",
         "lowercase",
         "no_rules_supplied",
         "no_rules_supplied_quoted_string",
@@ -110,8 +117,8 @@ def test_bigquery_type(jsonschema_type: str, jsonschema_format: str, expected: s
                 ingestion_strategy=IngestionStrategy.FIXED,
             ),
             {},
-            """CREATE OR REPLACE VIEW `project`.`some`.`table_view` AS 
-SELECT 
+            """CREATE OR REPLACE VIEW `project`.`some`.`table_view` AS
+SELECT
     CAST(JSON_VALUE(data, '$.int_col_1') as INT64) as int_col_1,
  FROM `project`.`some`.`table`""",
         ),
@@ -125,8 +132,8 @@ SELECT
                 ingestion_strategy=IngestionStrategy.FIXED,
             ),
             {"snake_case": True},
-            """CREATE OR REPLACE VIEW `project`.`some`.`table_view` AS 
-SELECT 
+            """CREATE OR REPLACE VIEW `project`.`some`.`table_view` AS
+SELECT
     CAST(JSON_VALUE(data, '$.IntCol1') as INT64) as int_col1,
  FROM `project`.`some`.`table`""",
         ),
@@ -366,8 +373,8 @@ SELECT
                 ingestion_strategy=IngestionStrategy.FIXED,
             ),
             {},
-            """CREATE OR REPLACE VIEW `my`.`neighbor`.`totoro_view` AS 
-SELECT 
+            """CREATE OR REPLACE VIEW `my`.`neighbor`.`totoro_view` AS
+SELECT
     JSON_VALUE(data, '$.id') as id,
     CAST(JSON_VALUE(data, '$.companyId') as INT64) as companyId,
     JSON_VALUE(data, '$.email') as email,
@@ -401,18 +408,18 @@ SELECT
       STRUCT(
         JSON_VALUE(data, '$.work.customColumns.column_1655996461265') as column_1655996461265,
         ARRAY(
-          SELECT   STRING(column_1644862416222__rows.column_1644862416222) as column_1644862416222
+          SELECT   JSON_VALUE(column_1644862416222__rows, '$') as column_1644862416222
           FROM UNNEST(
               JSON_QUERY_ARRAY(data, '$.work.customColumns.column_1644862416222')
           ) AS column_1644862416222__rows
-          WHERE   STRING(column_1644862416222__rows.column_1644862416222) IS NOT NULL
+          WHERE   JSON_VALUE(column_1644862416222__rows, '$') IS NOT NULL
         ) AS column_1644862416222,
         ARRAY(
-          SELECT   STRING(column_1644861659664__rows.column_1644861659664) as column_1644861659664
+          SELECT   JSON_VALUE(column_1644861659664__rows, '$') as column_1644861659664
           FROM UNNEST(
               JSON_QUERY_ARRAY(data, '$.work.customColumns.column_1644861659664')
           ) AS column_1644861659664__rows
-          WHERE   STRING(column_1644861659664__rows.column_1644861659664) IS NOT NULL
+          WHERE   JSON_VALUE(column_1644861659664__rows, '$') IS NOT NULL
         ) AS column_1644861659664
       ) as customColumns,
       STRUCT(
@@ -563,6 +570,97 @@ def test_schema_translator_views(
     )
 
 
+def test_schema_translator_generated_view_uses_json_query_for_json_values():
+    schema = {
+        "type": "object",
+        "properties": {
+            "object": {"type": ["object", "null"]},
+            "sources": {"type": ["array", "null"], "items": {"type": ["string", "null"]}},
+        },
+    }
+    table = BigQueryTable(
+        name="versions",
+        dataset="analytics",
+        project="project",
+        jsonschema={},
+        ingestion_strategy=IngestionStrategy.FIXED,
+    )
+
+    sql = SchemaTranslator(schema, {}).generate_view_statement(table)
+
+    assert "JSON_QUERY(data, '$.object') as object" in sql
+    assert "JSON_VALUE(sources__rows, '$') as sources" in sql
+    assert "JSON_VALUE(sources__rows, '$.sources')" not in sql
+    assert "CAST(JSON_VALUE" not in sql
+
+
+def test_schema_translator_generated_view_uses_configured_timestamp_format():
+    schema = {
+        "type": "object",
+        "properties": {
+            "created_at": {"type": ["string", "null"], "format": "date-time"},
+        },
+    }
+    table = BigQueryTable(
+        name="events",
+        dataset="analytics",
+        project="project",
+        jsonschema={},
+        ingestion_strategy=IngestionStrategy.FIXED,
+    )
+
+    sql = SchemaTranslator(
+        schema,
+        {},
+        timestamp_format="%Y-%m-%d %H:%M:%S %z",
+    ).generate_view_statement(table)
+
+    assert (
+        "PARSE_TIMESTAMP('%Y-%m-%d %H:%M:%S %z', JSON_VALUE(data, '$.created_at')) as created_at"
+        in sql
+    )
+
+
+def test_schema_translator_skips_sdk_sdc_fields_not_in_fixed_schema():
+    schema = {
+        "type": "object",
+        "properties": {
+            "_sdc_sync_started_at": {"type": ["string", "null"], "format": "date-time"},
+        },
+    }
+    table = BigQueryTable(
+        name="events",
+        dataset="analytics",
+        project="project",
+        jsonschema={},
+        ingestion_strategy=IngestionStrategy.FIXED,
+    )
+
+    sql = SchemaTranslator(schema, {}).generate_view_statement(table)
+
+    assert "_sdc_sync_started_at" not in sql
+
+
+def test_schema_translator_passes_through_fixed_table_sdc_fields():
+    schema = {
+        "type": "object",
+        "properties": {
+            "_sdc_extracted_at": {"type": ["string", "null"], "format": "date-time"},
+        },
+    }
+    table = BigQueryTable(
+        name="events",
+        dataset="analytics",
+        project="project",
+        jsonschema={},
+        ingestion_strategy=IngestionStrategy.FIXED,
+    )
+
+    sql = SchemaTranslator(schema, {}).generate_view_statement(table)
+
+    assert "_sdc_extracted_at as _sdc_extracted_at" in sql
+
+
 @pytest.mark.parametrize(
     "schema,transforms,expected",
     [
@@ -579,7 +677,7 @@ def test_schema_translator_views(
     ],
     ids=["basic_schema_translation", "schema_translation_with_transform"],
 )
-def test_schema_translator_tables(schema: dict, transforms: dict, expected: List[SchemaField]):
+def test_schema_translator_tables(schema: dict, transforms: dict, expected: list[SchemaField]):
     assert (
         SchemaTranslator(
             schema,
@@ -685,7 +783,7 @@ def test_schema_translator_tables(schema: dict, transforms: dict, expected: List
     ],
 )
 def test_schema_translator_records(
-    schema: dict, transforms: dict, records: List[dict], expected: List[dict]
+    schema: dict, transforms: dict, records: list[dict], expected: list[dict]
 ):
     assert [
         SchemaTranslator(
@@ -718,12 +816,11 @@ def test_jit_compile_proto():
         "TimeColumn": "00:00:00",
     }
     data = jit()
-    descript = jit.DESCRIPTOR
+    descript = cast(Any, jit).DESCRIPTOR
     for f in descript.fields:
         if f.name in payload:
             setattr(data, f.name, payload[f.name])
     assert (
-        data.SerializeToString()
-        == b"\x08\x01\x12\x04test\x19\x00\x00\x00\x00\x00\x00\xf0?"
+        data.SerializeToString() == b"\x08\x01\x12\x04test\x19\x00\x00\x00\x00\x00\x00\xf0?"
         b" \x01*\n2020-01-012\n2020-01-01:\x0800:00:00"
     )
